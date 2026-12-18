@@ -4397,9 +4397,8 @@ TEST_F(WatermarkTest, FlatVideoFramesWarnAndAllFlatVideosFail) {
     auto session = initVideo(settings);
     EXPECT_EQ(embedVideo(session.get()), 5);
     session.reset();
-    EXPECT_TRUE(std::ranges::any_of(observer.messages, [](const std::string& line) {
-        return line.find("Warning: 2 of the 5 frames selected for watermarking had too little variation in brightness") != std::string::npos;
-    }));
+    EXPECT_TRUE(std::ranges::any_of(
+        observer.messages, [](const std::string& line) { return line.find("Warning: 2 of the 5 frames selected for watermarking had too little variation in brightness") != std::string::npos; }));
 
     const std::string sentinel = "old destination";
     {
