@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <future>
 #include <numeric>
 #include <QDir>
@@ -15,6 +16,7 @@
 #include <QString>
 #include <QThread>
 #include <ratio>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -42,16 +44,17 @@ BenchmarkWorker::BenchmarkWorker(const int deviceIndex, QObject* parent) : QThre
 
 void BenchmarkWorker::run() {
     try {
-        // Extract bundled resource samples so Core APIs load them from disk
+        // extract bundled resource samples so Core APIs load them from disk
+        size_t extractedSamples = 0;
         if (tempDir.isValid()) {
             const QDir resourceDir(":/samples");
             for (const QString& fileName : resourceDir.entryList(QDir::Files)) {
                 QFile resFile(":/samples/" + fileName);
-                if (resFile.open(QIODevice::ReadOnly)) {
-                    QFile outFile(tempDir.path() + "/" + fileName);
-                    if (outFile.open(QIODevice::WriteOnly))
-                        outFile.write(resFile.readAll());
-                }
+                QFile outFile(tempDir.path() + "/" + fileName);
+                const QByteArray data = resFile.open(QIODevice::ReadOnly) ? resFile.readAll() : QByteArray();
+                if (data.isEmpty() || !outFile.open(QIODevice::WriteOnly) || outFile.write(data) != data.size() || !outFile.flush())
+                    throw std::runtime_error("Could not extract benchmark sample " + fileName.toStdString());
+                ++extractedSamples;
             }
             inputFolder = tempDir.path();
         } else {
@@ -59,10 +62,10 @@ void BenchmarkWorker::run() {
             return;
         }
 
-        // Select GPU before creating any buffers
+        // select GPU before creating any buffers
         initializeEnvironment(deviceIndex);
         const DeviceMemoryCleanup cleanup(deviceIndex);
-        // Pre-compile OpenCL kernels before the timed loop (no-op on other backends)
+        // pre-compile OpenCL kernels before the timed loop (no-op on other backends)
         buildOpenCLKernels();
         if (isInterruptionRequested()) {
             emit benchmarkCanceled();
@@ -75,8 +78,9 @@ void BenchmarkWorker::run() {
             return;
         }
 
-        // get the image files, if no valid image files are found, emit a finish signal with 0 FPS
         const std::vector<fs::path> validFiles = WatermarkCore::getValidImageFiles(inputDir);
+        if (validFiles.size() != extractedSamples)
+            throw std::runtime_error(std::format("Found {} of {} benchmark samples", validFiles.size(), extractedSamples));
         if (validFiles.empty()) {
             emit benchmarkFinished(0.0, 0.0, 0);
             return;
@@ -177,7 +181,7 @@ void BenchmarkWorker::run() {
                         }
                         // p change rebuilds the backend, PSNR change updates only the cached embedding strength
                         updateSessionParams(session.get(), p, psnr);
-                        // EMBED BENCHMARK
+                        // embed benchmark
                         auto [avgEmbedMs, embedFps, dummy] = measurePerformance([&]() {
                             embedImage(session.get());
                             finish();
@@ -189,7 +193,7 @@ void BenchmarkWorker::run() {
                         }
                         // necessary uint8 to float for detection
                         prepareDetectionImage(session.get());
-                        // DETECT BENCHMARK
+                        // detect benchmark
                         auto [avgDetectMs, detectFps, currentCorrelation] = measurePerformance([&]() { return detectEmbeddedBuffer(session.get()); });
                         if (isInterruptionRequested()) {
                             emit benchmarkCanceled();
@@ -201,7 +205,7 @@ void BenchmarkWorker::run() {
                             sumLogDetectFps += std::log(detectFps);
                             cellCount++;
                         }
-                        // Convert and scale outside timed sections before queueing across threads
+                        // convert and scale outside timed sections before queueing across threads
                         QImage& preview = previews[currentStep % previews.size()];
                         updatePreviewFromSession(session.get(), preview);
                         const int maxWidth = previewMaxWidth.load(std::memory_order_relaxed);
@@ -224,6 +228,9 @@ void BenchmarkWorker::run() {
             emit benchmarkCanceled();
             return;
         }
+        // scores are comparable only if every run uses the same tests
+        if (cellCount != totalSteps)
+            throw std::runtime_error(std::format("Only {} of {} benchmark cells were measured", cellCount, totalSteps));
         // calculate final score: geometric mean of cell FPS across all (image * p * psnr) combinations
         // geometric mean -> equal logarithmic weight to each cell
         const double finalEmbedFps = (cellCount > 0) ? std::exp(sumLogEmbedFps / cellCount) : 0.0;

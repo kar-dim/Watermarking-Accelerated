@@ -1,8 +1,8 @@
 #include "AvUtil.hpp"
 #include "buffer.hpp"
 #include "CheckedSize.hpp"
-#include "EncodeOptions.hpp"
 #include "common_utils.hpp"
+#include "EncodeOptions.hpp"
 #include "ImageFileBuffer.hpp"
 #include "ImagePixels.hpp"
 #include "ImagePixelsInternal.hpp"
@@ -21,6 +21,7 @@
 #include <format>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <omp.h>
 #include <stdexcept>
 #include <string>
@@ -46,8 +47,8 @@
 #endif
 
 extern "C" {
-#include "libavcodec/codec_par.h"
 #include "libavformat/avformat.h"
+#include "libavutil/rational.h"
 }
 
 /*!
@@ -85,6 +86,7 @@ struct PreloadedImage {
 struct ExportedImage {
     ImageOutputBuffer finalPixels;
     std::vector<uint8_t> alpha;
+    EmbedMark mark;
 };
 
 namespace {
@@ -102,6 +104,7 @@ ExportHandle createReusableExportBuffer() { return ExportHandle(new ExportedImag
 // move CPU output into idle export buffer, GPU builds clone device data
 void exportForSave(ImageSession* s, ExportedImage* p) {
     checkOutput(s);
+    p->mark = s->watermarkObj->embedMark();
 #if defined(_USE_GPU_)
     p->finalPixels = s->watermarkBuffer.clone();
 #else
@@ -139,6 +142,11 @@ void checkOutput(const ImageSession* s) {
     checkLoaded(s);
     if (!s->outputReady)
         throw std::logic_error("Embed an image before reading or saving its output");
+}
+
+void checkWatermarked(const EmbedMark& mark) {
+    if (!mark.added())
+        throw std::runtime_error("The image has too little variation in brightness to embed a watermark. Nothing was saved.");
 }
 
 #if defined(_USE_OPENCL_)
@@ -629,7 +637,7 @@ void ImageSaver::saveImpl(ImageSession* session, const string& outPath, const si
     const size_t pixels = InternalUtils::checkedProduct(static_cast<size_t>(session->currentRows), static_cast<size_t>(session->currentCols));
     const size_t bytes = InternalUtils::checkedProduct(pixels, session->currentIsRGB ? 9u : 3u) + session->imgBuffer.alphaChannel.size();
     std::unique_lock lock(mutex);
-    // One oversized image can proceed alone, otherwise include export, conversion and host pixels in the budget
+    // one oversized image can proceed alone, otherwise include export, conversion and host pixels in the budget
     slotFreed.wait(lock, [&] { return !freeSlots.empty() && (!maxInFlightBytes || !inFlightBytes || (bytes <= maxInFlightBytes && inFlightBytes <= maxInFlightBytes - bytes)); });
     const size_t index = freeSlots.back();
     freeSlots.pop_back();
@@ -649,12 +657,13 @@ void ImageSaver::saveImpl(ImageSession* session, const string& outPath, const si
                 try {
                     if (exactPath) {
                         const auto& output = *saveSlots[index].buffer;
+                        checkWatermarked(output.mark);
                         InternalUtils::saveImage(outPath, "", output.finalPixels, output.alpha, false);
                     } else {
                         flushToDiskAsync(saveSlots[index].buffer.get(), outPath);
                     }
                 } catch (...) { failure = std::current_exception(); }
-                // Idle slots must not retain GPU buffers outside the active save budget
+                // idle slots must not retain GPU buffers outside the active save budget
                 if (maxInFlightBytes)
                     *saveSlots[index].buffer = {};
                 {
@@ -744,7 +753,7 @@ void bindPreloadedImage(ImageSession* s, PreloadedHandle preloadedData) {
     if (replaceOutput)
         output = isRGB ? ImageOutputBuffer(eigen_utils::makeEigenRGBu8(rows, cols)) : ImageOutputBuffer(Gray8Buffer(rows, cols));
 #endif
-    // Commit only after every allocation succeeds because failed loads KEEP the old session usable
+    // commit only after every allocation succeeds because failed loads KEEP the old session usable
     if (rebuildEngine)
         s->watermarkObj = std::move(engine);
 #if defined(_USE_EIGEN_)
@@ -775,6 +784,11 @@ void embedImage(ImageSession* s) {
     else
         s->watermarkObj->makeWatermark(s->imgBuffer.image, s->watermarkBuffer, WatermarkBase::Layout::ColMajor);
     s->outputReady = true;
+}
+
+bool embedAddedWatermark(const ImageSession* s) {
+    checkOutput(s);
+    return s->watermarkObj->embedMark().added();
 }
 
 void finish() {
@@ -818,14 +832,19 @@ float detectEmbeddedBuffer(const ImageSession* s) {
 
 void saveImage(const ImageSession* s, const string& outPath) {
     checkOutput(s);
-    InternalUtils::saveImage(outPath, kWatermarkedSuffix, s->watermarkBuffer, s->imgBuffer.alphaChannel);
+    checkWatermarked(s->watermarkObj->embedMark());
+    InternalUtils::saveImageAtomic(outPath, kWatermarkedSuffix, s->watermarkBuffer, s->imgBuffer.alphaChannel);
 }
 
-void flushToDiskAsync(ExportedImage* handle, const string& outPath) { InternalUtils::saveImage(outPath, kWatermarkedSuffix, handle->finalPixels, handle->alpha, false); }
+void flushToDiskAsync(ExportedImage* handle, const string& outPath) {
+    checkWatermarked(handle->mark);
+    InternalUtils::saveImage(outPath, kWatermarkedSuffix, handle->finalPixels, handle->alpha, false);
+}
 
 void saveImageExact(const ImageSession* s, const string& outPath) {
     checkOutput(s);
-    InternalUtils::saveImage(outPath, "", s->watermarkBuffer, s->imgBuffer.alphaChannel);
+    checkWatermarked(s->watermarkObj->embedMark());
+    InternalUtils::saveImageAtomic(outPath, "", s->watermarkBuffer, s->imgBuffer.alphaChannel);
 }
 
 void VideoSessionDeleter::operator()(VideoSession* s) const { delete s; }
@@ -926,6 +945,16 @@ VideoHandle initVideo(const VideoSettings& settings) {
 // failed embed discards temporary file and preserves destination
 int embedVideo(VideoSession* s) { return embedVideo(s, true); }
 
+namespace {
+// a fade to black can leave a few frames too flat to watermark
+void reportFlatFrames(const VideoSession* s, const int frames, const uint64_t flatFrames) {
+    const uint64_t selected = (static_cast<uint64_t>(frames) + s->settings.watermarkInterval - 1) / s->settings.watermarkInterval;
+    video_utils::checkMediaError(flatFrames >= selected, "None of the selected frames had enough variation in brightness to embed a watermark. No output was written.");
+    if (flatFrames > 0)
+        video_utils::videoLog(s, std::format("Warning: {} of the {} frames selected for watermarking had too little variation in brightness to embed a watermark.\n", flatFrames, selected));
+}
+} // namespace
+
 int embedVideo(VideoSession* s, const bool replaceExistingOutput) {
     try {
         const video_utils::LibavLogScope logScope(s);
@@ -938,8 +967,10 @@ int embedVideo(VideoSession* s, const bool replaceExistingOutput) {
         video_utils::initOutputEncoder(s);
         reportProgress(s, VideoState::Processing);
         const bool needsFilter = initFilterGraph(s);
+        const uint64_t skippedBefore = s->watermarkObj->skippedEmbeds();
         const int framesProcessed = videoDispatcher(s, VideoMode::EMBED, needsFilter);
         video_utils::checkMediaError(framesProcessed <= 0, "No video frames were decoded");
+        reportFlatFrames(s, framesProcessed, s->watermarkObj->skippedEmbeds() - skippedBefore);
         reportProgress(s, VideoState::Finalizing);
         video_utils::flushAndFinalize(s, replaceExistingOutput);
         reportProgress(s, VideoState::Completed);

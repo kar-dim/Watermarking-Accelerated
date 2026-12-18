@@ -43,7 +43,7 @@ using EncoderParams = Owned<nvjpegEncoderParams, nvjpegEncoderParamsDestroy>;
 // interpolated chroma upsampling, like libjpeg's (fancy upsampling)
 constexpr unsigned int kHandleFlags = NVJPEG_FLAGS_UPSAMPLING_WITH_INTERPOLATION;
 // codec object sets per device, decoders are on critical path: one per concurrent batch load
-// ONE encoder is enough, more encoders would require more VRAM for no gains
+// one encoder is enough, more encoders would require more VRAM for no gains
 constexpr int kMaxEncoders = 1;
 
 bool succeeded(const nvjpegStatus_t status) { return status == NVJPEG_STATUS_SUCCESS; }
@@ -79,7 +79,7 @@ class CodecStream {
 
     cudaStream_t get() const { return stream_.get(); }
 
-    // The compute stream allocates or fills the image before nvJPEG can use it
+    // the compute stream allocates or fills the image before nvJPEG can use it
     cudaStream_t waitFor(cudaStream_t producer) const {
         CUDA_CHECK(cudaEventRecord(ready_.get(), producer));
         CUDA_CHECK(cudaStreamWaitEvent(get(), ready_.get()));
@@ -91,7 +91,7 @@ class CodecStream {
     Owned<CUevent_st, cudaEventDestroy> ready_;
 };
 
-// Concurrent decodes need their own nvJPEG state and scratch buffers
+// concurrent decodes need their own nvJPEG state and scratch buffers
 struct DecodeWorker {
     CodecStream codecStream;
     JpegStream jpegStream;
@@ -363,7 +363,7 @@ std::vector<uint8_t> nvjpeg_utils::encode(const CudaArray<uint8_t>& planes, cuda
             throw;
         }
         const bool retrieved = succeeded(nvjpegEncodeRetrieveBitstream(handle, state, jpeg.data(), &length, stream));
-        // The transfer can still reference the vector when retrieval returns
+        // the transfer can still reference the vector when retrieval returns
         CUDA_CHECK(cudaStreamSynchronize(stream));
         if (!retrieved)
             return std::nullopt;
@@ -372,7 +372,7 @@ std::vector<uint8_t> nvjpeg_utils::encode(const CudaArray<uint8_t>& planes, cuda
     };
     auto jpeg = encodeWith(worker->state.get());
     if (!jpeg && worker->hardwareEncoder) {
-        // Hardware JPEG encoders reject single-component input, retry on GPU compute backend
+        // hardware JPEG encoders reject single-component input, retry on GPU compute backend
         if (nvjpegEncoderState_t gpuState = worker->ensureGpuState(handle))
             jpeg = encodeWith(gpuState);
     }

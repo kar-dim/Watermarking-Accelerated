@@ -109,7 +109,7 @@ namespace video_utils {
 namespace {
 
 AVCodecContextPtr allocateCodecContext(const AVCodec* codec) {
-    AVCodecContextPtr context(avcodec_alloc_context3(codec));
+    AVCodecContextPtr context(video_utils::checkedAlloc(avcodec_alloc_context3(codec)));
     attachLibavLog(context.get());
     return context;
 }
@@ -134,7 +134,7 @@ struct EncodeQueue {
 
     explicit EncodeQueue(const std::stop_token cancel)
         : token(cancel), stop(cancel, [this] {
-              // The lock prevents cancellation from racing with a waiter going to sleep
+              // the lock prevents cancellation from racing with a waiter going to sleep
               const std::lock_guard lock(mtx);
               cv.notify_all();
           }) {}
@@ -474,7 +474,7 @@ MobiusParams hdrMobius(const VideoSession* s) { return MobiusParams::fromHdrPeak
 // probe through separate demuxer, rejected hardware path leaves input untouched
 AVFramePtr firstHardwareFrame(AVCodecContext* decoder, const VideoSession* session) {
     checkCancelled(session);
-    AVFormatContext* rawInput = avformat_alloc_context();
+    AVFormatContext* rawInput = video_utils::checkedAlloc(avformat_alloc_context());
     checkError(!rawInput, "Failed to allocate probe input");
     rawInput->interrupt_callback = {interruptVideo, const_cast<VideoSession*>(session)};
     const int opened = avformat_open_input(&rawInput, session->settings.videoFile.c_str(), nullptr, nullptr);
@@ -730,7 +730,7 @@ AVCodecContextPtr openDecoderHWAccel(VideoSession* session) {
         videoLog(session, "This HDR surface requires software tone mapping, falling back to software decoder (CPU).\n");
         return openSoftwareDecoder(inputCodecParams, pktTimebase, session->settings.cpuThreads);
     }
-    // Probe conversion only when the watermark pipeline needs another surface format
+    // probe conversion only when the watermark pipeline needs another surface format
     if (!isHDR(ctx.get()) && ctx->sw_pix_fmt != AV_PIX_FMT_NV12) {
         try {
             if (!probeCudaConversion(ctx.get(), session)) {
@@ -758,7 +758,7 @@ AVCodecContextPtr openDecoderHWAccel(VideoSession* session) {
 #endif
 
 #if defined(_USE_OPENCL_)
-// D3D11VA returns frame on submission, holding frames lets decode run ahead
+// d3D11VA returns frame on submission, holding frames lets decode run ahead
 constexpr int d3d11DecodeLookahead = 2;
 
 const AVCodec* findOpenCLVideoDecoder(const AVCodecID codecId, const AVHWDeviceType deviceType) {
@@ -784,7 +784,7 @@ const AVCodec* findOpenCLVideoDecoder(const AVCodecID codecId, const AVHWDeviceT
 void mapOpenCLVideoFrame(AVFramePtr& frame, VideoSession* session) {
     if (frame->format != AV_PIX_FMT_QSV)
         return;
-    AVFramePtr mapped(av_frame_alloc());
+    AVFramePtr mapped(video_utils::checkedAlloc(av_frame_alloc()));
     checkError(!mapped, "Failed to allocate a mapped QSV frame");
     mapped->format = AV_PIX_FMT_D3D11;
     checkAv(av_hwframe_map(mapped.get(), frame.get(), AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT), "Map decoded QSV frame to D3D11");
@@ -797,7 +797,7 @@ void mapOpenCLVideoFrame(AVFramePtr& frame, VideoSession* session) {
         if (!session->openclMappedFrames) {
             AVBufferRefPtr device(OclQueueManager::getInstance().getVideoInterop()->createDevice());
             checkError(!device, "Failed to reference the QSV mapping's D3D11 device");
-            session->openclMappedFrames.reset(av_hwframe_ctx_alloc(device.get()));
+            session->openclMappedFrames.reset(video_utils::checkedAlloc(av_hwframe_ctx_alloc(device.get())));
             checkError(!session->openclMappedFrames, "Failed to allocate QSV mapping metadata");
             auto* frames = reinterpret_cast<AVHWFramesContext*>(session->openclMappedFrames->data);
             frames->format = AV_PIX_FMT_D3D11;
@@ -973,7 +973,7 @@ string getFilterGraphString(const VideoSession* s, const AVCodecContext* decoder
     if (!matrix || decoder->colorspace == AVCOL_SPC_UNSPECIFIED)
         matrix = "bt2020nc";
     // tonemap uses matrix luma, tag BT.2020 matrix before tonemapping to avoid summing channels
-    // The peak is explicit: zscale drops the frame metadata
+    // the peak is explicit: zscale drops the frame metadata
     return std::format("zscale=pin={}:primaries={}:transfer=linear:min={}:tin={}:npl=100,setparams=colorspace={},tonemap=mobius:peak={},setparams=colorspace=gbr,"
                        "zscale=transfer=bt709:primaries=bt709:matrix=bt709:range=limited,format=yuv420p",
         primaries, primaries, matrix, av_color_transfer_name(decoder->color_trc), matrix, getHdrPeak(s));
@@ -1022,7 +1022,7 @@ void unpackPlane(uint8_t* dst, const int width, const int height, const int pitc
 }
 
 // packed plane into pitched host plane, single read then spread rows in place
-// No rectangle reads: Intel's driver CRASHES reading rectangles of D3D11-shared buffers (a CPU copy from the GPU address)
+// no rectangle reads: Intel's driver CRASHES reading rectangles of D3D11-shared buffers (a CPU copy from the GPU address)
 void readPlane(cl::CommandQueue& queue, const cl::Buffer& source, const size_t offset, const int width, const int height, uint8_t* dst, const int pitch, const bool blocking) {
     queue.enqueueReadBuffer(source, blocking ? CL_TRUE : CL_FALSE, offset, static_cast<size_t>(width) * height, dst);
     if (blocking)
@@ -1055,7 +1055,7 @@ AVFramePtr encoderFrame(VideoSession* s, const FrameTiming& timing) {
 #endif
         checkError(!s->encoderFramePool, "Failed to allocate the encoder frame pool");
     }
-    AVFramePtr encFrame(av_frame_alloc());
+    AVFramePtr encFrame(video_utils::checkedAlloc(av_frame_alloc()));
     checkError(!encFrame, "Failed to allocate encoder AVFrame");
     encFrame->buf[0] = av_buffer_pool_get(s->encoderFramePool.get());
     checkError(!encFrame->buf[0], "Failed to allocate encoder frame buffer");
@@ -1174,7 +1174,7 @@ void reportEncodedFormat(const VideoSession* s, const AVPacket* packet) {
 // pull all ready packets from the encoder and write them to the output container (non-blocking), the newest one is held back
 bool drainEncoderPackets(VideoSession* s, const bool draining = false) {
     if (!s->encodePacket) {
-        s->encodePacket.reset(av_packet_alloc());
+        s->encodePacket.reset(video_utils::checkedAlloc(av_packet_alloc()));
         checkError(!s->encodePacket, "Failed to allocate encoder output packet");
     }
     AVPacket* const pkt = s->encodePacket.get();
@@ -1270,7 +1270,7 @@ void encodeWorker(VideoSession* s, EncodeQueue& queue, std::exception_ptr& encEr
 
 #if defined(_USE_CUDA_)
 AVFramePtr allocNvencFrame(VideoSession* s, const PlanarLayout& layout, const FrameTiming& timing) {
-    AVFramePtr encFrame(av_frame_alloc());
+    AVFramePtr encFrame(video_utils::checkedAlloc(av_frame_alloc()));
     checkError(!encFrame, "Failed to allocate NVENC hw frame");
     encFrame->format = AV_PIX_FMT_CUDA;
     encFrame->width = layout.width;
@@ -1282,7 +1282,7 @@ AVFramePtr allocNvencFrame(VideoSession* s, const PlanarLayout& layout, const Fr
 }
 
 // NVENC from CUDA frames, copy Y plane and chroma into hw frame and queue to encode thread
-// Chroma is in surface layout: interleaved UV rows (NV12, NV16) in chroma[0], or U and V planes (YUV444P)
+// chroma is in surface layout: interleaved UV rows (NV12, NV16) in chroma[0], or U and V planes (YUV444P)
 void encodeFrameGPU(
     VideoSession* s, const uint8_t* ySrc, const int yPitch, const std::array<const uint8_t*, 2>& chroma, const std::array<int, 2>& chromaPitch, const FrameTiming& timing, EncodeQueue& queue) {
     const PlanarLayout layout = outputLayout(s);
@@ -1390,7 +1390,7 @@ void embedWatermark(VideoSession* s, int& framesCount, const AVFrame* frame, Enc
         pushToEncoder(s, queue, std::move(encFrame));
     } else {
         // passthrough: take a refcounted reference to the decoded frame (zero data copy)
-        AVFramePtr ref(av_frame_alloc());
+        AVFramePtr ref(video_utils::checkedAlloc(av_frame_alloc()));
         checkError(av_frame_ref(ref.get(), frame) < 0, "Failed to ref passthrough frame");
         // the deprecated full range (J) formats are relabeled, the encoder context already carries color_range=AVCOL_RANGE_JPEG
         ref->format = withoutFullRangeAlias(static_cast<AVPixelFormat>(ref->format));
@@ -1571,7 +1571,7 @@ void chromaToHost(VideoSession* s, const AVFrame* frame, AVFrame* encFrame, cons
 }
 
 // HDR P010LE tonemapped to BT.709 SDR in CUDA kernels, watermarked, then sent to encoder
-// One conversion gives the chroma and the watermark input or the SDR luma
+// one conversion gives the chroma and the watermark input or the SDR luma
 void embedHdrFrame(VideoSession* s, int& framesCount, const P010Planes& source, const AVFrame* frame, EncodeQueue& queue) {
     const auto stream = CudaStreamManager::getInstance().getComputeStream();
     const auto [height, width] = s->videoDims();
@@ -1691,11 +1691,11 @@ int processFrames(VideoSession* s, const bool needsFilter, const int filterInter
         s->progress.selectedFrames = (static_cast<std::uint64_t>(count) + s->settings.watermarkInterval - 1) / s->settings.watermarkInterval;
         reportProgress(s, VideoState::Processing, false, current);
     };
-    const AVPacketPtr packet(av_packet_alloc());
-    AVFramePtr frame(av_frame_alloc());
+    const AVPacketPtr packet(video_utils::checkedAlloc(av_packet_alloc()));
+    AVFramePtr frame(video_utils::checkedAlloc(av_frame_alloc()));
     AVFramePtr filteredFrame(nullptr);
     if (needsFilter)
-        filteredFrame.reset(av_frame_alloc());
+        filteredFrame.reset(video_utils::checkedAlloc(av_frame_alloc()));
     int framesCount = 0;
     long long droppedPackets = 0;
     int droppedRun = 0;
@@ -1723,9 +1723,12 @@ int processFrames(VideoSession* s, const bool needsFilter, const int filterInter
             mapOpenCLVideoFrame(frame, s);
 #endif
             const auto [expectedHeight, expectedWidth] = s->videoDims();
-            checkMediaError(frame->width != expectedWidth || frame->height != expectedHeight, resolutionChangeMessage(expectedWidth, expectedHeight, frame->width, frame->height));
+            // avoid formatting error messages for every frame
+            if (frame->width != expectedWidth || frame->height != expectedHeight)
+                checkMediaError(true, resolutionChangeMessage(expectedWidth, expectedHeight, frame->width, frame->height));
             const AVPixelFormat frameFormat = decodedPixelFormat(frame.get());
-            checkError(frameFormat != s->decodedFormat, pixelFormatChangeMessage(s->decodedFormat, frameFormat));
+            if (frameFormat != s->decodedFormat)
+                checkError(true, pixelFormatChangeMessage(s->decodedFormat, frameFormat));
             const ColorMetadata color = frameColor(*frame);
             const std::string colorDiff =
                 hasFirstFrameColor ? colorChange(firstFrameColor, color, expectedHeight, false) : colorChange(decoderColor(s->inputDecoderCtx.get()), color, expectedHeight, true);
@@ -1753,7 +1756,7 @@ int processFrames(VideoSession* s, const bool needsFilter, const int filterInter
                 processFrame(frame.get(), framesCount);
                 continue;
             }
-            AVFramePtr held(av_frame_alloc());
+            AVFramePtr held(video_utils::checkedAlloc(av_frame_alloc()));
             checkError(!held, "Failed to allocate a decoded frame reference");
             av_frame_move_ref(held.get(), frame.get());
             lookahead.push_back(std::move(held));
@@ -1786,9 +1789,10 @@ int processFrames(VideoSession* s, const bool needsFilter, const int filterInter
                 sendRet = avcodec_send_packet(s->inputDecoderCtx.get(), packet.get());
             }
             if (sendRet < 0 && sendRet != AVERROR(EAGAIN)) {
+                checkError(sendRet == AVERROR(ENOMEM), std::format("Decoder ran out of memory after {} frames", decodedFrames()));
                 if (droppedPackets++ == 0)
                     videoLog(s, std::format("Corrupt video packet skipped at frame {} ({})\n", decodedFrames(), avErrorText(sendRet)));
-                // Streams cut mid-GOP may reject packets before their first frame
+                // streams cut mid-GOP may reject packets before their first frame
                 if (decodedFrames() > 0) {
                     ++droppedRun;
                     checkError(droppedRun > maxDroppedRun,
@@ -1889,9 +1893,9 @@ bool configureFilterGraph(VideoSession* s, const AVCodecContext* decoder, const 
         par->format = sourceFormat;
         par->time_base = timeBase;
         if (firstFrame && firstFrame->hw_frames_ctx)
-            hwFramesRef.reset(av_buffer_ref(firstFrame->hw_frames_ctx));
+            hwFramesRef.reset(video_utils::checkedAlloc(av_buffer_ref(firstFrame->hw_frames_ctx)));
         else if (decoder->hw_frames_ctx)
-            hwFramesRef.reset(av_buffer_ref(decoder->hw_frames_ctx));
+            hwFramesRef.reset(video_utils::checkedAlloc(av_buffer_ref(decoder->hw_frames_ctx)));
         else if (decoder->hw_device_ctx) {
             AVBufferRef* rawFrames = av_hwframe_ctx_alloc(decoder->hw_device_ctx);
             checkError(!rawFrames, exceptionMessage + "av_hwframe_ctx_alloc");
@@ -2174,7 +2178,7 @@ void initOutputEncoder(VideoSession* s) {
         encCtx->pix_fmt = useGpuPipeline ? AV_PIX_FMT_CUDA : s->outputFormat;
         encCtx->time_base = s->videoStream->time_base.num > 0 && s->videoStream->time_base.den > 0 ? s->videoStream->time_base : AVRational{1, 30};
         encCtx->framerate = s->frameRate;
-        encCtx->sample_aspect_ratio = s->videoStream->codecpar->sample_aspect_ratio;
+        encCtx->sample_aspect_ratio = av_guess_sample_aspect_ratio(s->inputFormatCtx.get(), s->inputFormatCtx->streams[s->videoStreamIndex], nullptr);
 
         // tonemapped HDR to SDR writes SDR metadata, not source HDR flags
         const bool inputIsHDR = s->isHdr || isHDR(s->inputDecoderCtx.get());
@@ -2252,6 +2256,7 @@ void initOutputEncoder(VideoSession* s) {
     AVStream* outVideoStream = avformat_new_stream(s->outputFormatCtx.get(), nullptr);
     checkError(!outVideoStream, "Failed to create output video stream");
     checkAv(avcodec_parameters_from_context(outVideoStream->codecpar, encCtx.get()), "Failed to copy encoder parameters to output video stream");
+    outVideoStream->sample_aspect_ratio = encCtx->sample_aspect_ratio;
     outVideoStream->time_base = encCtx->time_base;
     // matroska derives default duration from framerate, without it durations drop
     outVideoStream->avg_frame_rate = encCtx->framerate;

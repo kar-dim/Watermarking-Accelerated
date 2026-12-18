@@ -35,7 +35,7 @@ class CudaMemPool {
     CudaMemPool& operator=(const CudaMemPool&) = delete;
 
     void setCapacity(const size_t totalVramBytes) {
-        // Idle buffers can crowd out allocations of other sizes
+        // idle buffers can crowd out allocations of other sizes
         constexpr size_t maxIdleBytes = 512ull << 20;
         maxPoolBytes = std::clamp<size_t>(totalVramBytes / 8, 1, maxIdleBytes);
     }

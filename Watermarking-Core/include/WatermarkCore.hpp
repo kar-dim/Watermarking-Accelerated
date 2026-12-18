@@ -53,7 +53,7 @@ using ImageHandle = std::unique_ptr<ImageSession, ImageSessionDeleter>;
 using PreloadedHandle = std::unique_ptr<PreloadedImage, PreloadedImageDeleter>;
 using ExportHandle = std::unique_ptr<ExportedImage, ExportedImageDeleter>;
 
-// Device selection is local to the calling thread, and by that allocations RETAIN their owning device
+// device selection is local to the calling thread, and by that allocations RETAIN their owning device
 bool initializeEnvironment(const int deviceIndex = 0);
 void updateSessionParams(ImageSession* session, const int p, const float psnr);
 bool isOpenCLBackend();
@@ -63,7 +63,7 @@ std::string getDeviceName(const int deviceIndex = -1);
 std::vector<std::string> getAvailableDevices();
 int getCurrentDeviceIndex();
 
-// Declare before sessions to return their idle GPU buffers at scope exit
+// declare before sessions to return their idle GPU buffers at scope exit
 class DeviceMemoryCleanup {
   public:
     explicit DeviceMemoryCleanup(int deviceIndex = -1) noexcept;
@@ -84,6 +84,7 @@ void bindPreloadedImage(ImageSession* session, PreloadedHandle preloadedData);
 std::pair<int, int> getImageDims(const ImageSession* s);
 OriginalPixelData takeOriginalPixelData(ImageSession* session);
 void embedImage(ImageSession* session);
+bool embedAddedWatermark(const ImageSession* session);
 void finish();
 void prepareDetectionImage(ImageSession* session);
 float detectLoadedImage(const ImageSession* session);

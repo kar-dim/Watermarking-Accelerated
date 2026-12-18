@@ -91,7 +91,7 @@ uint toByte(uint sample) {
 #ifdef WM_KEEP_P010
     return sample;
 #else
-    // P010 stores 10 significant bits in high bits of each 16-bit word
+    // p010 stores 10 significant bits in high bits of each 16-bit word
 #ifdef WM_INPUT_Y410
     return min(255u, (sample + 2u) >> 2);
 #else

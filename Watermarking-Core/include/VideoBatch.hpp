@@ -56,7 +56,7 @@ struct VideoBatchSummary {
     std::vector<VideoBatchUpdate> results;
 };
 
-// Callbacks are serialized across devices and may run on different worker threads
+// callbacks are serialized across devices and may run on different worker threads
 // callback error cancels the batch and returns to the caller after workers stop
 class VideoBatchObserver {
   public:

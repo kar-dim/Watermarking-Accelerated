@@ -155,10 +155,9 @@ ReductionMode reductionMode(const cl::Program& program) {
 size_t shiftScratchBytes(const cl::Program& program, const int p, const int groupSize) {
     if (reductionMode(program) != ReductionMode::Subgroup)
         return static_cast<size_t>(17 * groupSize) * sizeof(float);
-    const int groups = meShiftGroups(p);
     int largest = 0;
-    for (int group = 0; group < groups; ++group)
-        largest = std::max(largest, meFirstShift(p, (group + 1) * p / groups) - meFirstShift(p, group * p / groups));
+    for (int group = 0; group < meShiftGroups(p); ++group)
+        largest = std::max(largest, meGroupSlots(p, group));
     return reductionScratchBytes(program, "me_shift_sums", cl::NDRange(groupSize), largest);
 }
 

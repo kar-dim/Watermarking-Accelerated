@@ -14,18 +14,18 @@
  *  \author Dimitris Karatzas
  */
 
-// Convert float to fixed point uint64 for deterministic atomic additions
+// convert float to fixed point uint64 for deterministic atomic additions
 __device__ inline uint64_t toScaledUint64(float value) { return static_cast<uint64_t>(value * 1000000000.0f); }
 __device__ inline float toUnscaledFloat(uint64_t value) { return static_cast<float>(value * 1.0e-9f); }
 
 inline constexpr float kMeMaskPrescale = 1.0f / 255.0f;
 
-// Max functor for CUB block reductions
+// max functor for CUB block reductions
 struct MaxOp {
     __device__ __forceinline__ float operator()(const float a, const float b) const { return fmaxf(a, b); }
 };
 
-// Stores the three correlation sums reduced together by CUB
+// stores the three correlation sums reduced together by CUB
 struct CorrelationData {
     float dot;
     float normU;
@@ -33,20 +33,20 @@ struct CorrelationData {
     __device__ __forceinline__ CorrelationData operator+(const CorrelationData& other) const { return {dot + other.dot, normU + other.normU, normZ + other.normZ}; }
 };
 
-// Converts a packed lower triangular index to row and column coordinates
+// converts a packed lower triangular index to row and column coordinates
 __device__ inline int2 packedToRowCol(const int k) {
-    // Inverse triangular formula to find row coordinate
+    // inverse triangular formula to find row coordinate
     const int r = __float2int_rd(0.5f * (sqrtf(1.0f + 8.0f * k) - 1.0f));
     const int c = k - (r * (r + 1)) / 2;
     return make_int2(r, c);
 }
 
-// Clamps a value between lower and upper bounds
+// clamps a value between lower and upper bounds
 inline __device__ float clamp(float f, float a, float b) { return fmaxf(a, fminf(f, b)); }
 inline __device__ int clamp(int f, int a, int b) { return max(a, min(f, b)); }
 
-// Fills shared memory with the image tile around block outputs with clamped edges
-// Loads all values into registers first before writing to shared memory
+// fills shared memory with the image tile around block outputs with clamped edges
+// loads all values into registers first before writing to shared memory
 template <int p, int shDimFast, int shDimSlow, int THREADS>
 __device__ __forceinline__ void fillBlock(const float* __restrict__ input, float* __restrict__ sharedMem, const int tileSlow0, const int tileFast0, const int width, const int height) {
     constexpr int pad = p / 2;
@@ -76,28 +76,28 @@ __device__ __forceinline__ void fillBlock(const float* __restrict__ input, float
     }
 }
 
-// Prediction error tile where each thread processes 4 rows by 2 columns
-// Reuses loaded window columns across outputs while keeping coefficients in registers
+// prediction error tile where each thread processes 4 rows by 2 columns
+// reuses loaded window columns across outputs while keeping coefficients in registers
 template <int p>
 struct ErrorTile {
     static constexpr int pad = p / 2;
     static constexpr int coeffsSize = (p * p) - 1;
     static constexpr int threads = 256;
-    static constexpr int rows = 4; // Rows per thread along fast dimension
-    static constexpr int cols = 2; // Columns per thread along slow dimension
-    // Warp threads cover tile rows while warps step across columns
+    static constexpr int rows = 4; // rows per thread along fast dimension
+    static constexpr int cols = 2; // columns per thread along slow dimension
+    // warp threads cover tile rows while warps step across columns
     static constexpr int tileFast = 32 * rows;
     static constexpr int tileSlow = (threads / 32) * cols;
-    // Per-thread column window rounded up to float4 alignment
+    // per-thread column window rounded up to float4 alignment
     static constexpr int windowFast = ((rows + (2 * pad) + 3) / 4) * 4;
-    // Shared memory tile sized to cover padded windows across all threads
+    // shared memory tile sized to cover padded windows across all threads
     static constexpr int shFast = tileFast - rows + windowFast;
     static constexpr int shSlow = tileSlow + (2 * pad);
 
     __host__ static dim3 grid(const int width, const int height) { return dim3((height + tileFast - 1) / tileFast, (width + tileSlow - 1) / tileSlow); }
 };
 
-// Loads prediction coefficients into registers using float4 loads
+// loads prediction coefficients into registers using float4 loads
 template <int p>
 __device__ __forceinline__ void loadCoefficients(const float* __restrict__ coeffs, float (&coef)[ErrorTile<p>::coeffsSize]) {
 #pragma unroll
@@ -110,7 +110,7 @@ __device__ __forceinline__ void loadCoefficients(const float* __restrict__ coeff
     }
 }
 
-// Computes prediction errors for all outputs assigned to this thread, STRIDE: the rows of a region column
+// computes prediction errors for all outputs assigned to this thread, STRIDE: the rows of a region column
 template <int p, int STRIDE = ErrorTile<p>::shFast>
 __device__ __forceinline__ void predictionErrorTile(
     const float* __restrict__ region, const float (&coef)[ErrorTile<p>::coeffsSize], const int slow0, const int fast0, float (&error)[ErrorTile<p>::cols][ErrorTile<p>::rows]) {
@@ -118,7 +118,7 @@ __device__ __forceinline__ void predictionErrorTile(
     constexpr int center = (p * p) / 2;
     float dot[T::cols][T::rows] = {};
     float pixel[T::cols][T::rows];
-    // Maps window column wc to output column c
+    // maps window column wc to output column c
 #pragma unroll
     for (int wc = 0; wc < p + T::cols - 1; wc++) {
         float window[T::windowFast];
@@ -158,7 +158,7 @@ __device__ __forceinline__ void predictionErrorTile(
             error[c][r] = pixel[c][r] - dot[c][r];
 }
 
-// Stores 4 half values packed into an 8-byte structure
+// stores 4 half values packed into an 8-byte structure
 struct alignas(8) Half4 {
     __half2 lo, hi;
 };
@@ -169,7 +169,7 @@ __device__ __forceinline__ float4 toFloat4(const Half4 v) {
 }
 __device__ __forceinline__ float roundToHalf(const float value) { return __half2float(__float2half_rn(value)); }
 
-// Loads 4 consecutive rows with one 8-byte load when aligned or scalar reads otherwise
+// loads 4 consecutive rows with one 8-byte load when aligned or scalar reads otherwise
 __device__ __forceinline__ float4 loadRows4(const __half* __restrict__ input, const int x, const int y0, const int height) {
     const int idx = (x * height) + y0;
     if ((height & 3) == 0)
@@ -191,7 +191,7 @@ __device__ __forceinline__ void storeRows4(__half* __restrict__ output, const in
             output[idx + r] = __float2half_rn(v[r]);
 }
 
-// Prepares shared memory tile and coefficients, returning thread start coordinates
+// prepares shared memory tile and coefficients, returning thread start coordinates
 template <int p>
 __device__ __forceinline__ int2 setupErrorTile(
     const float* __restrict__ input, const float* __restrict__ coeffs, float* __restrict__ region, float (&coef)[ErrorTile<p>::coeffsSize], const int width, const int height) {
@@ -204,7 +204,7 @@ __device__ __forceinline__ int2 setupErrorTile(
     return make_int2(tileSlow0 + ((threadIdx.x / 32) * T::cols), tileFast0 + ((threadIdx.x % 32) * T::rows));
 }
 
-// Computes prediction error, creates u = (|e| / 255) * w, and tracks energy sums
+// computes prediction error, creates u = (|e| / 255) * w, and tracks energy sums
 template <int p>
 __global__ void __launch_bounds__(ErrorTile<p>::threads) me_error_sequence_u_sumsq_fused(const float* __restrict__ input, const __half* __restrict__ w, __half* __restrict__ u,
     const float* __restrict__ coeffs, uint64_t* __restrict__ globalSumSqMax, const int width, const int height, const int* __restrict__ stopFlag) {
@@ -217,9 +217,9 @@ __global__ void __launch_bounds__(ErrorTile<p>::threads) me_error_sequence_u_sum
     const int2 origin = setupErrorTile<p>(input, coeffs, region, coef, width, height);
 
     float error[T::cols][T::rows] = {};
-    if (!(*stopFlag)) // Skip computation if system solve failed
+    if (!(*stopFlag)) // skip computation if system solve failed
         predictionErrorTile<p>(region, coef, (threadIdx.x / 32) * T::cols, (threadIdx.x % 32) * T::rows, error);
-    // Outputs outside image bounds contribute zero
+    // outputs outside image bounds contribute zero
     float threadSumSq = 0.0f;
     float threadMax = 0.0f;
 #pragma unroll
@@ -239,7 +239,7 @@ __global__ void __launch_bounds__(ErrorTile<p>::threads) me_error_sequence_u_sum
         storeRows4(u, origin.x + c, origin.y, height, make_float4(uv[0], uv[1], uv[2], uv[3]));
     }
 
-    // Block reductions for sum and maximum, followed by atomic updates
+    // block reductions for sum and maximum, followed by atomic updates
     const float blockTotalSq = BlockReduceT(sumStorage).Sum(threadSumSq);
     const float blockMax = BlockReduceT(maxStorage).Reduce(threadMax, MaxOp{});
     if (threadIdx.x == 0) {
@@ -248,19 +248,19 @@ __global__ void __launch_bounds__(ErrorTile<p>::threads) me_error_sequence_u_sum
     }
 }
 
-// Detection tile: the prediction error e of the image is computed on the tile and a halo around it, then the prediction error of |e| * w
+// detection tile: the prediction error e of the image is computed on the tile and a halo around it, then the prediction error of |e| * w
 // (the ME mask times the watermark, not divided by max|e|: the correlation does not depend on the scale) and the correlation sums
 template <int p>
 struct DetectTile {
     using T = ErrorTile<p>;
     static constexpr int pad = p / 2;
     static constexpr int threads = 256;
-    // Tile patches per thread
+    // tile patches per thread
     static constexpr int own = 2;
     static constexpr int warpsSlow = (threads / 32) * T::cols;
     static constexpr int tileSlow = own * warpsSlow;
     static constexpr int ownPatches = own * threads;
-    // Halo in whole patches: the tile's own patches stay patches of the grown tile
+    // halo in whole patches: the tile's own patches stay patches of the grown tile
     static constexpr int haloSlow = ((pad + T::cols - 1) / T::cols) * T::cols;
     static constexpr int haloFast = ((pad + T::rows - 1) / T::rows) * T::rows;
     static constexpr int patchesFast = (T::tileFast + (2 * haloFast)) / T::rows;
@@ -269,7 +269,7 @@ struct DetectTile {
     static constexpr int sidePatchesSlow = haloSlow / T::cols;
     static constexpr int sidePatches = 2 * sidePatchesSlow * patchesFast;
     static constexpr int patches = ownPatches + sidePatches + (2 * (haloFast / T::rows) * tilePatchesSlow);
-    // Image tile around the grown tile, windows of the patches start at multiples of 4 rows
+    // image tile around the grown tile, windows of the patches start at multiples of 4 rows
     static constexpr int imageFast = (patchesFast * T::rows) - T::rows + T::windowFast;
     static constexpr int imageSlow = tileSlow + (2 * haloSlow) + (2 * pad);
     static constexpr int maskedFast = T::shFast;
@@ -279,7 +279,7 @@ struct DetectTile {
 
     __host__ static dim3 grid(const int width, const int height) { return dim3((height + T::tileFast - 1) / T::tileFast, (width + tileSlow - 1) / tileSlow); }
 
-    // Patch on the grown tile: the threads' tile patches first, then the patches around the tile
+    // patch on the grown tile: the threads' tile patches first, then the patches around the tile
     __device__ static __forceinline__ int2 patchPosition(const int patch) {
         if (patch < ownPatches)
             return make_int2(sidePatchesSlow + (patch / tilePatchesFast), (haloFast / T::rows) + (patch % tilePatchesFast));
@@ -308,7 +308,7 @@ __device__ __forceinline__ void maskPatch(const __half* __restrict__ w, const fl
     }
 }
 
-// Detection in one kernel, e never leaves the block. The last finished block writes the correlation
+// detection in one kernel, e never leaves the block. The last finished block writes the correlation
 template <int p>
 __global__ void __launch_bounds__(DetectTile<p>::threads)
     detect_correlation_fused(const float* __restrict__ input, const __half* __restrict__ w, const float* __restrict__ coeffs, float* __restrict__ partialDots, float* __restrict__ partialNormU,
@@ -322,7 +322,7 @@ __global__ void __launch_bounds__(DetectTile<p>::threads)
     float coef[T::coeffsSize];
     const int tileSlow0 = blockIdx.y * D::tileSlow;
     const int tileFast0 = blockIdx.x * T::tileFast;
-    // First grown tile column and first masked row in the image
+    // first grown tile column and first masked row in the image
     const int slow0 = tileSlow0 - D::haloSlow;
     const int maskedFast0 = tileFast0 - D::pad;
     // fillBlock starts pad before the origin it is given
@@ -330,7 +330,7 @@ __global__ void __launch_bounds__(DetectTile<p>::threads)
     loadCoefficients<p>(coeffs, coef);
     __syncthreads();
 
-    // Out-of-bounds pixels or failed solves contribute zero
+    // out-of-bounds pixels or failed solves contribute zero
     CorrelationData threadData = {0.0f, 0.0f, 0.0f};
     if (!(*stopFlag)) {
         // e of the own tile patches and |e| * w of the halo patches wait in registers until no thread reads the image tile
@@ -419,7 +419,7 @@ __global__ void __launch_bounds__(DetectTile<p>::threads)
         }
     }
 
-    // Thread 0 writes block reduction totals
+    // thread 0 writes block reduction totals
     __shared__ bool isLastBlock;
     const int numBlocks = gridDim.x * gridDim.y;
     const CorrelationData blockSum = BlockReduceT(temp_storage).Sum(threadData);
@@ -428,7 +428,7 @@ __global__ void __launch_bounds__(DetectTile<p>::threads)
         partialDots[blockIdxFlat] = blockSum.dot;
         partialNormU[blockIdxFlat] = blockSum.normU;
         partialNormZ[blockIdxFlat] = blockSum.normZ;
-        // Ensure block results are visible before atomic counter increment
+        // ensure block results are visible before atomic counter increment
         __threadfence();
         isLastBlock = atomicAdd(blockCounter, 1u) == static_cast<unsigned int>(numBlocks - 1);
     }
@@ -436,7 +436,7 @@ __global__ void __launch_bounds__(DetectTile<p>::threads)
     if (!isLastBlock)
         return;
 
-    // Final block sums all block outputs and writes normalized correlation
+    // final block sums all block outputs and writes normalized correlation
     CorrelationData total = {0.0f, 0.0f, 0.0f};
     for (int i = threadIdx.x; i < numBlocks; i += D::threads) {
         total.dot += __ldcg(partialDots + i);
@@ -448,11 +448,11 @@ __global__ void __launch_bounds__(DetectTile<p>::threads)
         const float normU = sqrtf(sum.normU);
         const float normZ = sqrtf(sum.normZ);
         *correlation = (normU > 1e-12f && normZ > 1e-12f) ? (sum.dot / (normU * normZ)) : 0.0f;
-        *blockCounter = 0; // Reset counter for next launch
+        *blockCounter = 0; // reset counter for next launch
     }
 }
 
-// Converts solver variable index to row-major coefficient index
+// converts solver variable index to row-major coefficient index
 template <int p>
 __device__ __forceinline__ int coefficientIndex(const int k) {
     constexpr int center = (p * p) / 2;
@@ -464,7 +464,7 @@ __device__ __forceinline__ int coefficientIndex(const int k) {
     return originalPixel - (originalPixel > center);
 }
 
-// Emulated double precision using two floats (hi + lo) for roughly 48 bits of precision
+// emulated double precision using two floats (hi + lo) for roughly 48 bits of precision
 struct FloatFloat {
     float hi, lo;
 
@@ -472,23 +472,23 @@ struct FloatFloat {
     __device__ __forceinline__ FloatFloat(const float value) : hi(value), lo(0.0f) {}
     __device__ __forceinline__ FloatFloat(const float h, const float l) : hi(h), lo(l) {}
 
-    // Exact sum of two floats using Dekker addition
+    // exact sum of two floats using Dekker addition
     __device__ static __forceinline__ FloatFloat twoSum(const float a, const float b) {
         const float s = a + b;
         const float v = s - a;
         return {s, (a - (s - v)) + (b - v)};
     }
-    // Fast exact sum when magnitude of a is greater than or equal to b
+    // fast exact sum when magnitude of a is greater than or equal to b
     __device__ static __forceinline__ FloatFloat quickTwoSum(const float a, const float b) {
         const float s = a + b;
         return {s, b - (s - a)};
     }
-    // Exact product of two floats using FMA
+    // exact product of two floats using FMA
     __device__ static __forceinline__ FloatFloat twoProd(const float a, const float b) {
         const float p = a * b;
         return {p, fmaf(a, b, -p)};
     }
-    // Exact conversion from uint64 to float-float
+    // exact conversion from uint64 to float-float
     __device__ static __forceinline__ FloatFloat fromUint64(const uint64_t value) {
         const float h = __ull2float_rn(value);
         return quickTwoSum(h, static_cast<float>(static_cast<long long>(value) - static_cast<long long>(h)));
@@ -500,14 +500,14 @@ struct FloatFloat {
         p.lo = fmaf(a.hi, b.lo, fmaf(a.lo, b.hi, p.lo));
         return quickTwoSum(p.hi, p.lo);
     }
-    // Computes c - a * b with fast error compensation for Cholesky updates
+    // computes c - a * b with fast error compensation for Cholesky updates
     __device__ __forceinline__ friend FloatFloat fnma(const FloatFloat a, const FloatFloat b, const FloatFloat c) {
         const float ph = __fmul_rn(a.hi, b.hi); // fmul_rn on purpose
         const float pl = fmaf(a.hi, b.lo, fmaf(a.lo, b.hi, fmaf(a.hi, b.hi, -ph)));
         const FloatFloat s = twoSum(c.hi, -ph);
         return quickTwoSum(s.hi, s.lo + (c.lo - pl));
     }
-    // Fast reciprocal square root refined with one float-float Newton step
+    // fast reciprocal square root refined with one float-float Newton step
     __device__ __forceinline__ friend FloatFloat rsqrt(const FloatFloat v) {
         const float h = rsqrtf(v.hi);
         const FloatFloat vh2 = v * twoProd(h, h);
@@ -517,13 +517,32 @@ struct FloatFloat {
     __device__ __forceinline__ friend FloatFloat shfl(const FloatFloat v, const int srcLane) { return {__shfl_sync(0xffffffffu, v.hi, srcLane), __shfl_sync(0xffffffffu, v.lo, srcLane)}; }
 };
 
-// Reads an image pixel with edge clamping
+// reads an image pixel with edge clamping
 __device__ __forceinline__ float clampedPixel(const float* __restrict__ input, const int r, const int c, const int width, const int height) {
     return input[(static_cast<size_t>(clamp(c, 0, width - 1)) * height) + clamp(r, 0, height - 1)];
 }
 
-// Reduces thread sums in the block and updates global output with atomic adds
-template <int NUM>
+// removing the sample mean keeps small differences from getting rounding away
+// we use integers to get the same mean in every block
+__device__ __forceinline__ float centerValue(const float* __restrict__ input, const int width, const int height) {
+    int sum = 0;
+#pragma unroll
+    for (int i = 1; i < 8; i += 2) {
+#pragma unroll
+        for (int j = 1; j < 8; j += 2)
+            sum += static_cast<int>(input[(static_cast<size_t>((j * width) / 8) * height) + ((i * height) / 8)] + 0.5f);
+    }
+    return static_cast<float>((sum + 8) / 16);
+}
+
+// unsigned atomic adds work for negative sums (in two's complement)
+template <int p>
+__device__ __forceinline__ uint64_t toFixed(const float value) {
+    return static_cast<uint64_t>(__float2ll_rn(value * MeShiftLayout<p>::fixedScale));
+}
+
+// reduces thread sums in the block and updates global output with atomic adds
+template <int p, int NUM>
 __device__ __forceinline__ void reduceShiftSums(const float (&sums)[NUM], uint64_t* __restrict__ output, const int stride, float* __restrict__ warpSums) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -542,11 +561,11 @@ __device__ __forceinline__ void reduceShiftSums(const float (&sums)[NUM], uint64
 #pragma unroll
         for (int w = 0; w < 8; w++)
             v += warpSums[(w * NUM) + i];
-        atomicAdd(output + (i * stride), toScaledUint64(v));
+        atomicAdd(output + (i * stride), toFixed<p>(v));
     }
 }
 
-// Loads N consecutive floats with aligned float4 loads, OFF is the misalignment of "span" in floats (the 16-byte chunks also cover
+// loads N consecutive floats with aligned float4 loads, OFF is the misalignment of "span" in floats (the 16-byte chunks also cover
 // up to 3 floats before and after the span)
 template <int OFF, int N>
 __device__ __forceinline__ void loadSpanChunks(const float* __restrict__ span, float (&out)[N]) {
@@ -561,7 +580,7 @@ __device__ __forceinline__ void loadSpanChunks(const float* __restrict__ span, f
                 out[(4 * q) + i - OFF] = v[i];
     }
 }
-// Same, for a column span at any float alignment (column heights that are not a multiple of 4)
+// same, for a column span at any float alignment (column heights that are not a multiple of 4)
 template <int N>
 __device__ __forceinline__ void loadSpan(const float* __restrict__ span, float (&out)[N]) {
     switch ((reinterpret_cast<uintptr_t>(span) / sizeof(float)) & 3) {
@@ -572,9 +591,10 @@ __device__ __forceinline__ void loadSpan(const float* __restrict__ span, float (
     }
 }
 
-// Accumulates shift sums for RUN rows across COLS neighboring columns, ALIGNED: the column height is a multiple of 4 (16-byte aligned columns)
+// accumulates shift sums for RUN rows across COLS neighboring columns, ALIGNED: the column height is a multiple of 4 (16-byte aligned columns)
 template <int p, bool ALIGNED, int RUN, int DC0, int DC1, int NUM, int COLS = 1>
-__device__ __forceinline__ void sumColumnRun(const float* __restrict__ input, const int c, const int r0, const int width, const int height, float (&sums)[NUM], const int validCols = COLS) {
+__device__ __forceinline__ void sumColumnRun(
+    const float* __restrict__ input, const int c, const int r0, const int width, const int height, float (&sums)[NUM], const float center, const int validCols = COLS) {
     using L = MeShiftLayout<p>;
     constexpr int HALO = 8; // >= maxShift, a multiple of 4 for aligned float4 loads
     constexpr int WINDOW = RUN + (2 * HALO);
@@ -583,12 +603,12 @@ __device__ __forceinline__ void sumColumnRun(const float* __restrict__ input, co
     constexpr int chunkSlack = ALIGNED ? 0 : 3;
     const bool interiorRun = r0 >= L::pad && r0 + RUN <= height - L::pad && r0 + RUN + chunkSlack <= height;
 
-    // Scale task values while zeroing pixels outside inner image rows
+    // skip border rows here because they are counted separately
     float a[COLS][RUN];
 #pragma unroll
     for (int j = 0; j < COLS; j++) {
         const float* colA = input + (static_cast<size_t>(clamp(c + j, 0, width - 1)) * height);
-        const float scale = j < validCols ? L::productScale : 0.0f;
+        const float mask = j < validCols ? 1.0f : 0.0f;
         if (interiorRun) {
             float run[RUN];
             if constexpr (ALIGNED)
@@ -597,14 +617,26 @@ __device__ __forceinline__ void sumColumnRun(const float* __restrict__ input, co
                 loadSpan(colA + r0, run);
 #pragma unroll
             for (int t = 0; t < RUN; t++)
-                a[j][t] = run[t] * scale;
+                a[j][t] = (run[t] - center) * mask;
         } else {
 #pragma unroll
             for (int t = 0; t < RUN; t++) {
                 const int r = r0 + t;
-                a[j][t] = (r >= L::pad && r < height - L::pad) ? colA[r] * scale : 0.0f;
+                a[j][t] = (r >= L::pad && r < height - L::pad) ? (colA[r] - center) * mask : 0.0f;
             }
         }
+    }
+    // reuse -center * columnSum between shifts, this saves one subtraction (per pixel)
+    float start[COLS];
+#pragma unroll
+    for (int j = 0; j < COLS; j++) {
+        float columnSum = 0.0f;
+#pragma unroll
+        for (int t = 0; t < RUN; t++)
+            columnSum += a[j][t];
+        start[j] = -center * columnSum;
+        if constexpr (DC1 > L::maxShift)
+            sums[L::firstOrderSlot - L::firstShift(DC0)] += columnSum;
     }
 
     const bool fastWindow = r0 - HALO >= 0 && r0 + RUN + HALO + chunkSlack <= height;
@@ -626,10 +658,10 @@ __device__ __forceinline__ void sumColumnRun(const float* __restrict__ input, co
         for (int j = 0; j < COLS; j++) {
             const int dc = k - j;
             if (dc < DC0 || dc >= DC1)
-                continue; // Resolved at compile time
+                continue; // resolved at compile time
 #pragma unroll
             for (int dr = (dc == 0 ? 0 : -L::maxShift); dr <= L::maxShift; dr++) {
-                float sum = 0.0f;
+                float sum = start[j];
 #pragma unroll
                 for (int t = 0; t < RUN; t++)
                     sum = fmaf(a[j][t], w[t + HALO + dr], sum);
@@ -639,9 +671,9 @@ __device__ __forceinline__ void sumColumnRun(const float* __restrict__ input, co
     }
 }
 
-// Accumulates shift sums along a border row for columns in range
+// accumulates shift sums along a border row for columns in range
 template <int p, int RUN, int DC0, int DC1, int NUM>
-__device__ __forceinline__ void sumRowRun(const float* __restrict__ source, const int r, const int c0, const int width, const int height, float (&sums)[NUM]) {
+__device__ __forceinline__ void sumRowRun(const float* __restrict__ source, const int r, const int c0, const int width, const int height, float (&sums)[NUM], const float center) {
     using L = MeShiftLayout<p>;
     constexpr int WINDOW = RUN + (DC1 - 1 - DC0);
     const size_t columnStride = L::copyBorderRows ? 1 : height;
@@ -654,8 +686,15 @@ __device__ __forceinline__ void sumRowRun(const float* __restrict__ source, cons
 #pragma unroll
     for (int t = 0; t < RUN; t++) {
         const int c = c0 + t;
-        a[t] = (c >= L::pad && c < width - L::pad) ? rowA[c * columnStride] * L::productScale : 0.0f;
+        a[t] = (c >= L::pad && c < width - L::pad) ? rowA[c * columnStride] - center : 0.0f;
     }
+    float runSum = 0.0f;
+#pragma unroll
+    for (int t = 0; t < RUN; t++)
+        runSum += a[t];
+    const float start = -center * runSum;
+    if constexpr (DC1 > L::maxShift)
+        sums[L::firstOrderSlot - L::firstShift(DC0)] += runSum;
 #pragma unroll
     for (int dr = -L::maxShift; dr <= L::maxShift; dr++) {
         const float* rowB = row(r + dr);
@@ -666,8 +705,8 @@ __device__ __forceinline__ void sumRowRun(const float* __restrict__ source, cons
 #pragma unroll
         for (int dc = DC0; dc < DC1; dc++) {
             if (dc == 0 && dr < 0)
-                continue; // Skip opposite shift already covered
-            float sum = 0.0f;
+                continue; // skip opposite shift already covered
+            float sum = start;
 #pragma unroll
             for (int t = 0; t < RUN; t++)
                 sum = fmaf(a[t], w[t + dc - DC0], sum);
@@ -676,7 +715,7 @@ __device__ __forceinline__ void sumRowRun(const float* __restrict__ source, cons
     }
 }
 
-// Copies top and bottom border rows into a contiguous row-major buffer: slots [0, 3 * pad) hold the top image rows and slots
+// copies top and bottom border rows into a contiguous row-major buffer: slots [0, 3 * pad) hold the top image rows and slots
 // [3 * pad, 6 * pad) the bottom ones (borderCopyRow maps an image row to its slot). For small images (height < 6 * pad) the two parts
 // clamp source row inside image bounds
 template <int p>
@@ -694,7 +733,7 @@ __global__ void me_copy_border_rows(const float* __restrict__ input, float* __re
 template <int V>
 using IntConstant = std::integral_constant<int, V>;
 
-// Dispatches the column shift range for the block's assigned group at compile time
+// dispatches the column shift range for the block's assigned group at compile time
 template <int p, int G = 0, typename Work>
 __device__ __forceinline__ void forColumnShiftGroup(const int group, Work&& work) {
     using L = MeShiftLayout<p>;
@@ -706,7 +745,7 @@ __device__ __forceinline__ void forColumnShiftGroup(const int group, Work&& work
         forColumnShiftGroup<p, G + 1>(group, work);
 }
 
-// Single-launch kernel computing all inner and border shift sums. Separate kernels for aligned and misaligned columns (see sumColumnRun): the
+// single-launch kernel computing all inner and border shift sums. Separate kernels for aligned and misaligned columns (see sumColumnRun): the
 // misaligned loads would cost the aligned kernel registers
 template <int p, bool ALIGNED>
 __global__ void __launch_bounds__(256, 2) me_shift_sums(const float* __restrict__ input, const float* __restrict__ borderRowsCopy, uint64_t* __restrict__ shiftSums, const int width, const int height,
@@ -714,7 +753,10 @@ __global__ void __launch_bounds__(256, 2) me_shift_sums(const float* __restrict_
     using L = MeShiftLayout<p>;
     constexpr int RUN = L::interiorRun;
     constexpr int G = L::shiftGroups;
-    __shared__ float warpSums[8 * L::numShifts];
+    __shared__ float warpSums[8 * L::numSlots];
+    const float center = centerValue(input, width, height);
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        shiftSums[L::centerSlot] = static_cast<uint64_t>(center);
 
     const bool isBorder = blockIdx.x >= interiorBlocks;
     const int localBlock = isBorder ? blockIdx.x - interiorBlocks : blockIdx.x;
@@ -737,9 +779,9 @@ __global__ void __launch_bounds__(256, 2) me_shift_sums(const float* __restrict_
             const int stride = (interiorBlocks / G) * blockDim.x;
             for (int task = groupBlock * blockDim.x + threadIdx.x; task < totalTasks; task += stride) {
                 const int c = COLS * (task / runsPerColumn);
-                sumColumnRun<p, ALIGNED, RUN, DC0, DC1, NUM, COLS>(input, L::pad + c, (task % runsPerColumn) * RUN, width, height, sums, min(COLS, interiorColumns - c));
+                sumColumnRun<p, ALIGNED, RUN, DC0, DC1, NUM, COLS>(input, L::pad + c, (task % runsPerColumn) * RUN, width, height, sums, center, min(COLS, interiorColumns - c));
             }
-            reduceShiftSums<NUM>(sums, shiftSums + SHIFT0, 1, warpSums);
+            reduceShiftSums<p, NUM>(sums, shiftSums + SHIFT0, 1, warpSums);
         } else {
             const int line = groupBlock / borderBlocksPerLine;
             const int lineBlock = groupBlock % borderBlocksPerLine;
@@ -749,23 +791,43 @@ __global__ void __launch_bounds__(256, 2) me_shift_sums(const float* __restrict_
             const int runs = ((isBorderRow ? width : height) + RUN - 1) / RUN;
             for (int run = lineBlock * blockDim.x + threadIdx.x; run < runs; run += borderBlocksPerLine * blockDim.x) {
                 if (isBorderRow)
-                    sumRowRun<p, RUN, DC0, DC1>(L::copyBorderRows ? borderRowsCopy : input, fixedCoord, run * RUN, width, height, sums);
+                    sumRowRun<p, RUN, DC0, DC1>(L::copyBorderRows ? borderRowsCopy : input, fixedCoord, run * RUN, width, height, sums, center);
                 else
-                    sumColumnRun<p, ALIGNED, RUN, DC0, DC1>(input, fixedCoord, run * RUN, width, height, sums);
+                    sumColumnRun<p, ALIGNED, RUN, DC0, DC1>(input, fixedCoord, run * RUN, width, height, sums, center);
             }
             uint64_t* output = shiftSums + (isBorderRow ? L::borderRowsOffset : L::borderColsOffset) + (SHIFT0 * L::borderSize) + border;
-            reduceShiftSums<NUM>(sums, output, L::borderSize, warpSums);
+            reduceShiftSums<p, NUM>(sums, output, L::borderSize, warpSums);
         }
     });
 }
 
-// Builds one entry of the solver system from inner shift sums, borders, and corners
+// rowLo and colLo include the border padding
 template <int p>
-__device__ uint64_t buildSystemEntry(const float* __restrict__ input, const uint64_t* __restrict__ shiftSums, const int entry, const int width, const int height) {
+__device__ __forceinline__ uint64_t firstOrderSum(
+    const float* __restrict__ input, const uint64_t* __restrict__ shiftSums, const int rowLo, const int colLo, const int width, const int height, const float center) {
+    using L = MeShiftLayout<p>;
+    uint64_t fixedSum = shiftSums[L::firstOrderSlot];
+#pragma unroll
+    for (int i = 0; i < 2 * L::pad; i++)
+        fixedSum += shiftSums[L::borderRowsOffset + (L::firstOrderSlot * L::borderSize) + rowLo + i] + shiftSums[L::borderColsOffset + (L::firstOrderSlot * L::borderSize) + colLo + i];
+    float corners = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2 * L::pad; i++) {
+        const int r = L::borderToCoord(rowLo + i, height);
+#pragma unroll
+        for (int j = 0; j < 2 * L::pad; j++)
+            corners += clampedPixel(input, r, L::borderToCoord(colLo + j, width), width, height) - center;
+    }
+    return fixedSum + toFixed<p>(corners);
+}
+
+// builds one entry of the solver system from inner shift sums, borders, and corners
+template <int p>
+__device__ uint64_t buildSystemEntry(const float* __restrict__ input, const uint64_t* __restrict__ shiftSums, const int entry, const int width, const int height, const float center) {
     using L = MeShiftLayout<p>;
     constexpr int N = L::windowSize - 1;
     constexpr int RxSize = (N * (N + 1)) / 2;
-    // Maps solver variable to window pixel index
+    // maps solver variable to window pixel index
     auto toWindow = [](const int k) {
         const int e = coefficientIndex<p>(k);
         return e + (e >= L::windowCenter);
@@ -779,7 +841,7 @@ __device__ uint64_t buildSystemEntry(const float* __restrict__ input, const uint
         wa = toWindow(entry - RxSize);
         wb = L::windowCenter;
     }
-    // Map window coordinates to shift offset, swapping direction if needed
+    // map window coordinates to shift offset, swapping direction if needed
     int baseRow = (wa % p) - L::pad, baseCol = (wa / p) - L::pad;
     int dr = (wb % p) - (wa % p), dc = (wb / p) - (wa / p);
     if (dc < 0 || (dc == 0 && dr < 0)) {
@@ -789,7 +851,7 @@ __device__ uint64_t buildSystemEntry(const float* __restrict__ input, const uint
         dc = -dc;
     }
     const int shift = L::shiftIndex(dr, dc);
-    // Accumulate border sums across the contiguous window range
+    // accumulate border sums across the contiguous window range
     const int rowLo = baseRow + L::pad;
     const int colLo = baseCol + L::pad;
     uint64_t fixedSum = shiftSums[shift];
@@ -803,29 +865,32 @@ __device__ uint64_t buildSystemEntry(const float* __restrict__ input, const uint
 #pragma unroll
         for (int j = 0; j < 2 * L::pad; j++) {
             const int c = L::borderToCoord(colLo + j, width);
-            corners += clampedPixel(input, r, c, width, height) * clampedPixel(input, r + dr, c + dc, width, height);
+            corners += (clampedPixel(input, r, c, width, height) - center) * (clampedPixel(input, r + dr, c + dc, width, height) - center);
         }
     }
-    return fixedSum + toScaledUint64(corners * L::productScale);
+    // undo centering here because the solver needs products of the original pixels
+    const uint64_t m = static_cast<uint64_t>(center);
+    const uint64_t first = firstOrderSum<p>(input, shiftSums, rowLo, colLo, width, height, center) + firstOrderSum<p>(input, shiftSums, rowLo + dr, colLo + dc, width, height, center);
+    return fixedSum + toFixed<p>(corners) + (m * first) + (static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * m * m * static_cast<uint64_t>(L::fixedScale));
 }
 
-// Blocked Cholesky solver in float-float arithmetic using panel updates
-// Panels factor 8 columns at a time with warp shuffles, followed by a trailing submatrix update
+// blocked Cholesky solver in float-float arithmetic using panel updates
+// panels factor 8 columns at a time with warp shuffles, followed by a trailing submatrix update
 template <int N>
 struct CholeskyLayout {
     static constexpr int NB = 8;
     static_assert(N % NB == 0, "N = p^2 - 1 is a multiple of 8 for odd p");
     static constexpr int packedSize = (N * (N + 1)) / 2;
-    // Rows below the diagonal block assigned per warp
+    // rows below the diagonal block assigned per warp
     static constexpr int panelRowsPerWarp = 32 - NB;
-    // Dense panel buffer for trailing submatrix update
+    // dense panel buffer for trailing submatrix update
     static constexpr int panelStride = (2 * NB) + 4;
     static constexpr int panelSize = (N - NB) * panelStride;
-    // Packed index for lower triangular element (r >= c)
+    // packed index for lower triangular element (r >= c)
     __device__ static __forceinline__ int idx(const int r, const int c) { return ((r * (r + 1)) / 2) + c; }
 };
 
-// Factors an 8-column panel and updates the right-hand side using warp shuffles
+// factors an 8-column panel and updates the right-hand side using warp shuffles
 template <int N>
 __device__ __forceinline__ void choleskyPanel(FloatFloat* __restrict__ sA, FloatFloat* __restrict__ sB, FloatFloat* __restrict__ sInv, float* __restrict__ sPanel, const int k0, int& sAbort) {
     using C = CholeskyLayout<N>;
@@ -834,26 +899,32 @@ __device__ __forceinline__ void choleskyPanel(FloatFloat* __restrict__ sA, Float
     const int warp = threadIdx.x >> 5;
     const bool diagonal = lane < NB;
     const int row = diagonal ? k0 + lane : k0 + NB + (warp * C::panelRowsPerWarp) + (lane - NB);
-    const bool valid = row < N;
+    const bool active = warp * C::panelRowsPerWarp < max(N - k0 - NB, 1);
+    const bool valid = active && row < N;
 
     FloatFloat a[NB];
     FloatFloat b = valid ? sB[row] : FloatFloat(0.0f);
 #pragma unroll
     for (int j = 0; j < NB; j++)
         a[j] = valid && (!diagonal || j <= lane) ? sA[C::idx(row, k0 + j)] : FloatFloat(0.0f);
+    // all active warps must read the diagonal rows before warp 0 overwrites them
+    if (N - k0 - NB > C::panelRowsPerWarp)
+        __syncthreads();
+    if (!active)
+        return;
 
     bool positiveDefinite = true;
     FloatFloat pivot = shfl(a[0], 0);
 #pragma unroll
     for (int k = 0; k < NB; k++) {
-        positiveDefinite &= pivot.hi > 1e-3f; // Check positive definiteness threshold
+        positiveDefinite &= pivot.hi > 1e-3f; // check positive definiteness threshold
         const FloatFloat inv = rsqrt(pivot);
-        const FloatFloat l = a[k] * inv; // Scale panel entries by inverse pivot square root
-        // Compute next pivot along the critical path
+        const FloatFloat l = a[k] * inv; // scale panel entries by inverse pivot square root
+        // compute next pivot along the critical path
         if (k + 1 < NB)
             pivot = shfl(fnma(l, l, a[k + 1]), k + 1);
         const FloatFloat y = shfl(b, k) * inv;
-        // Update panel rows using warp shuffles without branching
+        // update panel rows using warp shuffles without branching
 #pragma unroll
         for (int j = k + 1; j < NB; j++)
             a[j] = fnma(l, shfl(l, j), a[j]);
@@ -883,7 +954,7 @@ __device__ __forceinline__ void choleskyPanel(FloatFloat* __restrict__ sA, Float
         sAbort = 1;
 }
 
-// Updates trailing submatrix A22 -= L21 * L21^T
+// updates trailing submatrix A22 -= L21 * L21^T
 template <int N, int BLOCK>
 __device__ __forceinline__ void choleskyTrailingUpdate(FloatFloat* __restrict__ sA, const float* __restrict__ sPanel, const int k0) {
     using C = CholeskyLayout<N>;
@@ -900,7 +971,7 @@ __device__ __forceinline__ void choleskyTrailingUpdate(FloatFloat* __restrict__ 
             reinterpret_cast<float4*>(pj)[v] = reinterpret_cast<const float4*>(sPanel + (coords.y * C::panelStride))[v];
         }
         const int index = C::idx(first + coords.x, first + coords.y);
-        // Accumulate low parts first and normalize once at the end
+        // accumulate low parts first and normalize once at the end
         const FloatFloat acc = sA[index];
         float hi = acc.hi, lo = acc.lo;
 #pragma unroll
@@ -915,7 +986,7 @@ __device__ __forceinline__ void choleskyTrailingUpdate(FloatFloat* __restrict__ 
     }
 }
 
-// Backward substitution L^T * x = y within a single warp using shuffles
+// backward substitution L^T * x = y within a single warp using shuffles
 template <int p>
 __device__ __forceinline__ void choleskyBackSubstitution(const FloatFloat* __restrict__ sA, const FloatFloat* __restrict__ sB, const FloatFloat* __restrict__ sInv, float* __restrict__ X) {
     constexpr int N = (p * p) - 1;
@@ -946,23 +1017,23 @@ __device__ __forceinline__ void choleskyBackSubstitution(const FloatFloat* __res
             X[coefficientIndex<p>(lane + (32 * s))] = static_cast<float>(y[s]);
 }
 
-// Assembles the solver matrix entries in parallel across grid blocks
+// assembles the solver matrix entries in parallel across grid blocks
 template <int p>
 __global__ void me_build_system(const float* __restrict__ input, const uint64_t* __restrict__ shiftSums, uint64_t* __restrict__ system, const int width, const int height) {
     constexpr int N = (p * p) - 1;
     const int entry = blockIdx.x * blockDim.x + threadIdx.x;
     if (entry < ((N * (N + 1)) / 2) + N)
-        system[entry] = buildSystemEntry<p>(input, shiftSums, entry, width, height);
+        system[entry] = buildSystemEntry<p>(input, shiftSums, entry, width, height, static_cast<float>(shiftSums[MeShiftLayout<p>::centerSlot]));
 }
 
-// Solves Rx * x = rx using blocked Cholesky decomposition in shared memory
+// solves Rx * x = rx using blocked Cholesky decomposition in shared memory
 template <int p, int BLOCK>
 __global__ void __launch_bounds__(BLOCK)
     me_solve_system(const uint64_t* __restrict__ system, uint64_t* __restrict__ shiftSums, uint64_t* __restrict__ embedSums, float* __restrict__ X, int* __restrict__ stopFlag) {
     constexpr int N = (p * p) - 1;
     using C = CholeskyLayout<N>;
     static_assert(BLOCK >= 32 * ((N - C::NB + C::panelRowsPerWarp - 1) / C::panelRowsPerWarp), "not enough warps for the first panel");
-    // Packed Rx followed by rx vector
+    // packed Rx followed by rx vector
     constexpr int systemSize = C::packedSize + N;
     __shared__ FloatFloat sSystem[systemSize];
     FloatFloat* sA = sSystem;
@@ -970,7 +1041,7 @@ __global__ void __launch_bounds__(BLOCK)
     __shared__ FloatFloat sInv[N];
     __shared__ __align__(16) float sPanel[C::panelSize > 0 ? C::panelSize : 1];
     __shared__ int sAbort;
-    // Load all system values into registers before converting
+    // load all system values into registers before converting
     constexpr int loadsPerThread = (systemSize + BLOCK - 1) / BLOCK;
     uint64_t values[loadsPerThread];
 #pragma unroll
@@ -989,11 +1060,10 @@ __global__ void __launch_bounds__(BLOCK)
     __syncthreads();
 
     for (int k0 = 0; k0 < N; k0 += C::NB) {
-        // Only activate warps needed for the current panel rows
-        if ((threadIdx.x >> 5) * C::panelRowsPerWarp < max(N - k0 - C::NB, 1))
-            choleskyPanel<N>(sA, sB, sInv, sPanel, k0, sAbort);
+        // all warps must enter because the barrier waits for the whole block
+        choleskyPanel<N>(sA, sB, sInv, sPanel, k0, sAbort);
         __syncthreads();
-        if (sAbort) { // Exit early if matrix is not positive definite
+        if (sAbort) { // exit early if matrix is not positive definite
             if (threadIdx.x == 0)
                 *stopFlag = 1;
             return;
@@ -1010,7 +1080,7 @@ __global__ void __launch_bounds__(BLOCK)
     }
 }
 
-// Computes embedding strength and checks whether the image is flat: sumSq[0] = sum(u^2) (fixed point), sumSq[1] = max|e| (float bits)
+// computes embedding strength and checks whether the image is flat: sumSq[0] = sum(u^2) (fixed point), sumSq[1] = max|e| (float bits)
 __device__ __forceinline__ float embedStrength(const uint64_t* __restrict__ sumSq, const float strengthNumerator) {
     const float uSumSquared = toUnscaledFloat(sumSq[0]);
     const float normFactor = 1.0f / ((__uint_as_float(static_cast<unsigned int>(sumSq[1])) + 1.0e-6f) * kMeMaskPrescale);
@@ -1018,21 +1088,30 @@ __device__ __forceinline__ float embedStrength(const uint64_t* __restrict__ sumS
     return normalizedSumSquared > 1e-3f ? strengthNumerator * rsqrtf(uSumSquared) : 0.0f;
 }
 
-// Rounds and clamps a floating point value to an 8-bit pixel
+// slot 2 marks a skipped image and slot 3 counts skipped frames
+__device__ __forceinline__ void recordStrength(uint64_t* __restrict__ sumSq, const float strength) {
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && threadIdx.y == 0) {
+        sumSq[2] = strength == 0.0f;
+        sumSq[3] += strength == 0.0f;
+    }
+}
+
+// rounds and clamps a floating point value to an 8-bit pixel
 __device__ __forceinline__ uint8_t toPixel(const float value) { return static_cast<uint8_t>(clamp(value + 0.5f, 0.0f, 255.0f)); }
 
-// Loads 4 consecutive pixels as float4
+// loads 4 consecutive pixels as float4
 __device__ __forceinline__ float4 loadPixels4(const uint8_t* __restrict__ input, const int vectorIndex) {
     const uchar4 bytes = reinterpret_cast<const uchar4*>(input)[vectorIndex];
     return make_float4(bytes.x, bytes.y, bytes.z, bytes.w);
 }
 __device__ __forceinline__ float4 loadPixels4(const float* __restrict__ input, const int vectorIndex) { return reinterpret_cast<const float4*>(input)[vectorIndex]; }
 
-// Adds watermark to image channels: output = input + strength * u
+// adds watermark to image channels: output = input + strength * u
 template <typename T>
-__global__ void apply_watermark_fused(const T* __restrict__ input, const __half* __restrict__ u, const uint64_t* __restrict__ sumSq, uint8_t* __restrict__ output, const float strengthNumerator,
+__global__ void apply_watermark_fused(const T* __restrict__ input, const __half* __restrict__ u, uint64_t* __restrict__ sumSq, uint8_t* __restrict__ output, const float strengthNumerator,
     const int planeElements, const int numChannels) {
     const float strength = embedStrength(sumSq, strengthNumerator);
+    recordStrength(sumSq, strength);
     const int stride = blockDim.x * gridDim.x;
     const int first = blockIdx.x * blockDim.x + threadIdx.x;
     const int planeVectors = planeElements / 4;
@@ -1070,6 +1149,6 @@ __global__ void apply_watermark_fused(const T* __restrict__ input, const __half*
     }
 }
 
-// Grayscale embedding transposing column-major input to row-major output via shared memory
+// grayscale embedding transposing column-major input to row-major output via shared memory
 __global__ void apply_watermark_row_major(
-    const float* __restrict__ input, const __half* __restrict__ u, const uint64_t* __restrict__ sumSq, uint8_t* __restrict__ output, const float strengthNumerator, const int width, const int height);
+    const float* __restrict__ input, const __half* __restrict__ u, uint64_t* __restrict__ sumSq, uint8_t* __restrict__ output, const float strengthNumerator, const int width, const int height);

@@ -17,11 +17,11 @@
  *  \author Dimitris Karatzas
  */
 
-// Application entry point initializing Qt and launching the main window
+// application entry point initializing Qt and launching the main window
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     app.setWindowIcon(QIcon(":/assets/watermark_icon.ico"));
-    // Share painted widget colors with the stylesheet
+    // share painted widget colors with the stylesheet
     QFile styleFile(":/stylesheets/main.qss");
     (void)styleFile.open(QFile::ReadOnly);
     QString stylesheet = QString::fromUtf8(styleFile.readAll());
@@ -50,7 +50,7 @@ int main(int argc, char* argv[]) {
     // show the main window
     WatermarkingUI window;
     window.show();
-    // Center the main window on the active display monitor
+    // center the main window on the active display monitor
     QScreen* startupScreen = QGuiApplication::screenAt(QCursor::pos());
     if (startupScreen == nullptr)
         startupScreen = QGuiApplication::primaryScreen();

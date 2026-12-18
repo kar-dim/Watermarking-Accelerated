@@ -32,7 +32,7 @@ class OclQueueManager {
     static inline std::mutex registryMutex;
     static inline std::unordered_map<cl_device_id, std::shared_ptr<OclQueueManager>> devices;
     static inline std::atomic<uint64_t> nextGeneration{0};
-    // Each worker selects its own device without changing another worker's context
+    // each worker selects its own device without changing another worker's context
     static inline thread_local std::shared_ptr<OclQueueManager> selected;
 
     static std::vector<std::pair<cl::Platform, cl::Device>> enumerateGpuDevices() {
@@ -60,7 +60,7 @@ class OclQueueManager {
             throw std::runtime_error("No OpenCL GPU devices found.");
         if (deviceIndex < 0 || deviceIndex >= static_cast<int>(gpus.size()))
             throw std::runtime_error("OpenCL device index out of range: " + std::to_string(deviceIndex));
-        // Adapter indices can change between selection and worker startup
+        // adapter indices can change between selection and worker startup
         if (expected && gpus[deviceIndex].second() != expected)
             throw std::runtime_error("The selected OpenCL adapter changed before initialization");
         std::lock_guard lock(registryMutex);

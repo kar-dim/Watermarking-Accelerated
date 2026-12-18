@@ -21,20 +21,20 @@ class PredictionErrorMatrixData {
     static constexpr int windowSize = p * p;
     static constexpr int pad = p / 2;
     static constexpr int windowCenter = windowSize / 2;
-    // Keep only unique shift directions (dc > 0 or dc == 0 with dr >= 0)
+    // keep only unique shift directions (dc > 0 or dc == 0 with dr >= 0)
     static constexpr int maxShift = p - 1;
     static constexpr int shiftSpan = (2 * maxShift) + 1;
     static constexpr int numShifts = ((shiftSpan * shiftSpan) + 1) / 2;
-    // Border rows and columns outside the inner image area
+    // border rows and columns outside the inner image area
     static constexpr int borderSize = 4 * pad;
 
     using LocalVector = Eigen::Matrix<float, localSize, 1>;
-    // Double precision prevents rounding errors on large images
+    // double precision prevents rounding errors on large images
     using AccumVector = Eigen::Matrix<double, localSize, 1>;
     using AccumMatrix = Eigen::Matrix<double, localSize, localSize>;
     using WindowMatrix = Eigen::Matrix<double, windowSize, windowSize>;
 
-    // Per-thread shift sums for inner rows and border rows
+    // per-thread shift sums for inner rows and border rows
     struct alignas(64) ShiftSums {
         std::array<double, numShifts> inner;
         std::array<double, numShifts * borderSize> borderRows;
@@ -43,21 +43,21 @@ class PredictionErrorMatrixData {
     const int rows, cols;
     std::vector<ShiftSums> threadSums;
     // border columns processed once, threads write directly
-    std::vector<double> borderCols; // Inner row sums per shift and border column
-    std::vector<double> corners;    // Corner sums per shift, border row, and border column
+    std::vector<double> borderCols; // inner row sums per shift and border column
+    std::vector<double> corners;    // corner sums per shift, border row, and border column
     WindowMatrix windowSums;
 
     static constexpr int shiftIndex(const int dr, const int dc) { return dc == 0 ? dr : (maxShift + 1) + ((dc - 1) * shiftSpan) + (dr + maxShift); }
 
-    // Maximum shifts processed together in one pass, their sums stay in registers
+    // maximum shifts processed together in one pass, their sums stay in registers
 #if defined(__AVX512F__)
     static constexpr int maxShiftsPerPass = 24;
 #else
     static constexpr int maxShiftsPerPass = 12;
 #endif
 
-    // Computes dot products for NUM consecutive row shifts using vector instructions
-    // Inner rows run vectorized, while boundary rows read clamped neighbor values
+    // computes dot products for NUM consecutive row shifts using vector instructions
+    // inner rows run vectorized, while boundary rows read clamped neighbor values
     template <int NUM>
     void innerDots(const float* __restrict colA, const float* __restrict colB, const int dr0, float* __restrict dots) const {
         using namespace Simd;
@@ -65,7 +65,7 @@ class PredictionErrorMatrixData {
         const int rStart = pad;
         const int rEnd = rows - pad;
         const int mainLo = std::clamp(-dr0, rStart, rEnd);
-        // The last partner load starts 4 * (quads - 1) rows after the first shift
+        // the last partner load starts 4 * (quads - 1) rows after the first shift
         const int mainHi = std::clamp(rows - (dr0 + (4 * (quads - 1))), mainLo, rEnd);
         Vec acc[NUM];
         for (auto& lane : acc)
@@ -76,7 +76,7 @@ class PredictionErrorMatrixData {
             Vec partners[quads];
             for (int q = 0; q < quads; q++)
                 partners[q] = load(colB + r + dr0 + (4 * q));
-            // Constant k: the window shifts resolve at compile time and the sums stay in registers
+            // constant k: the window shifts resolve at compile time and the sums stay in registers
 #pragma clang loop unroll(full)
             for (int k = 0; k < NUM; k++)
                 acc[k] = fmadd(a, window(partners, k), acc[k]);
@@ -108,11 +108,11 @@ class PredictionErrorMatrixData {
             }
         };
         edgeRows(rStart, mainLo);
-        // Remainder rows and bottom edge rows
+        // remainder rows and bottom edge rows
         edgeRows(r, rEnd);
     }
 
-    // Splits COUNT row shifts into balanced passes that fit in vector registers
+    // splits COUNT row shifts into balanced passes that fit in vector registers
     template <int COUNT>
     void innerDotsRun(const float* colA, const float* colB, const int dr0, float* dots) const {
         constexpr int passes = (COUNT + maxShiftsPerPass - 1) / maxShiftsPerPass;
@@ -122,10 +122,10 @@ class PredictionErrorMatrixData {
             innerDotsRun<COUNT - first>(colA, colB, dr0 + first, dots + first);
     }
 
-    // Maps a border row index to the unclamped image row coordinate
+    // maps a border row index to the unclamped image row coordinate
     int borderRowToRow(const int border) const { return border < 2 * pad ? border - pad : rows - (3 * pad) + border; }
 
-    // Gathers clamped neighbor values needed by border row calculations
+    // gathers clamped neighbor values needed by border row calculations
     static constexpr int borderPartnerCount = (2 * pad) + (2 * maxShift);
     static constexpr int borderPartnerIndex(const int border) { return (border < 2 * pad ? border : border + (2 * maxShift)) + maxShift; }
     std::array<float, 2 * borderPartnerCount> borderPartners(const float* colB) const {
@@ -137,7 +137,7 @@ class PredictionErrorMatrixData {
         return partners;
     }
 
-    // Computes all shift sums for a single column
+    // computes all shift sums for a single column
     void sumColumn(const float* image, const int c, ShiftSums& sums) {
         const bool innerColumn = c >= pad && c < cols - pad;
         const int borderCol = c < pad ? c + pad : (2 * pad) + c - (cols - pad);
@@ -171,20 +171,21 @@ class PredictionErrorMatrixData {
         }
     }
 
-    // Combines inner sum, border rows, border columns, and corners for a window position
+    // combines inner sum, border rows, border columns, and corners for a window position
     double windowSum(const int shift, const int baseRow, const int baseCol, const ShiftSums& total) const {
-        // Border indices covered by this window are contiguous
+        // border indices covered by this window are contiguous
         const int rowLo = baseRow + pad, rowHi = baseRow + (3 * pad);
         const int colLo = baseCol + pad, colHi = baseCol + (3 * pad);
         double value = total.inner[shift];
+        using Strip = Eigen::Array<double, 2 * pad, 1>;
+        Strip cornerSums = Strip::Zero();
         for (int border = rowLo; border < rowHi; border++) {
             value += total.borderRows[(shift * borderSize) + border];
-            for (int borderC = colLo; borderC < colHi; borderC++)
-                value += corners[(((shift * borderSize) + border) * borderSize) + borderC];
+            cornerSums += Eigen::Map<const Strip>(&corners[(((shift * borderSize) + border) * borderSize) + colLo]);
         }
         for (int borderC = colLo; borderC < colHi; borderC++)
             value += borderCols[(shift * borderSize) + borderC];
-        return value;
+        return value + cornerSums.sum();
     }
 
   public:
@@ -193,11 +194,11 @@ class PredictionErrorMatrixData {
     AccumMatrix Rx;
 
   public:
-    // Allocates buffers for the given image dimensions
+    // allocates buffers for the given image dimensions
     PredictionErrorMatrixData(const int rows, const int cols)
         : rows(rows), cols(cols), threadSums(omp_get_max_threads()), borderCols(numShifts * borderSize), corners(numShifts * borderSize * borderSize) {}
 
-    // Computes Rx and rx from shift sums and solves the system with Cholesky
+    // computes Rx and rx from shift sums and solves the system with Cholesky
     bool computeCoefficients(const float* image) {
         const bool useParallel = static_cast<size_t>(rows) * cols >= 32768;
         threadSums.resize(std::max<size_t>(threadSums.size(), useParallel ? omp_get_max_threads() : 1));
@@ -222,12 +223,12 @@ class PredictionErrorMatrixData {
             for (int i = 0; i < numShifts * borderSize; i++)
                 total.borderRows[i] += sums.borderRows[i];
         }
-        // Fill the symmetric matrix of window pair sums
+        // fill the symmetric matrix of window pair sums
         for (int wa = 0; wa < windowSize; wa++) {
             for (int wb = wa; wb < windowSize; wb++) {
                 int baseRow = (wa % p) - pad, baseCol = (wa / p) - pad;
                 int dr = (wb % p) - (wa % p), dc = (wb / p) - (wa / p);
-                // Swap direction when needed to match the stored positive half-shift
+                // swap direction when needed to match the stored positive half-shift
                 if (dc < 0 || (dc == 0 && dr < 0)) {
                     baseRow += dr;
                     baseCol += dc;
@@ -237,7 +238,7 @@ class PredictionErrorMatrixData {
                 windowSums(wa, wb) = windowSums(wb, wa) = windowSum(shiftIndex(dr, dc), baseRow, baseCol, total);
             }
         }
-        // Build Rx for neighbor pairs and rx for neighbor-to-center pairs
+        // build Rx for neighbor pairs and rx for neighbor-to-center pairs
         for (int k = 0; k < localSize; k++) {
             const int wk = k + (k >= windowCenter);
             rx(k) = windowSums(wk, windowCenter);
@@ -246,7 +247,7 @@ class PredictionErrorMatrixData {
         }
         if (!Rx.allFinite() || !rx.allFinite())
             return false;
-        // Solve Rx * coefficients = rx using upper Cholesky decomposition
+        // solve Rx * coefficients = rx using upper Cholesky decomposition
         Eigen::LLT<AccumMatrix, Eigen::Upper> llt(Rx);
         if (llt.info() != Eigen::Success || !(llt.matrixLLT().diagonal().array().square() > 1e-3).all())
             return false;

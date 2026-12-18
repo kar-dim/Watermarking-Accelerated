@@ -41,7 +41,7 @@ void VideoWorker::setPreview(const bool enabled, const int width, const int heig
 VideoUpdate VideoWorker::takeUpdate() {
     const std::lock_guard lock(mutex_);
     VideoUpdate result;
-    // Keep the last progress for quiet polls, drain previews and messages only once
+    // keep the last progress for quiet polls, drain previews and messages only once
     result.progress = pending_.progress;
     result.preview = std::exchange(pending_.preview, {});
     result.logs = std::exchange(pending_.logs, {});
@@ -101,7 +101,7 @@ void VideoWorker::onDetection(const VideoDetection& result) {
     if (csvStream_->status() != QTextStream::Ok)
         throw std::runtime_error("Could not write the detection results");
     const std::lock_guard lock(mutex_);
-    // The CSV keeps every sample, only the results waiting for the UI are bounded
+    // the CSV keeps every sample, only the results waiting for the UI are bounded
     if (pending_.results.size() == 200)
         pending_.results.pop_front();
     pending_.results.push_back(result);

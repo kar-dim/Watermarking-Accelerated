@@ -75,7 +75,7 @@ def write_median_run(runs: list[Path], output: Path) -> None:
     for cells in zip(*tables):
         if len({(row["p"], row["resolution"], row["operation"]) for row in cells}) != 1:
             raise RuntimeError("benchmark runs list their cases in different orders")
-        # The whole row of the median run keeps its fps and seconds consistent
+        # the whole row of the median run keeps its fps and seconds consistent
         rows.append(sorted(cells, key=lambda row: float(row["fps"]))[len(cells) // 2])
     with output.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=fieldnames)

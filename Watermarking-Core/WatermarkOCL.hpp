@@ -32,10 +32,7 @@ class WatermarkOCL final : public WatermarkBase {
         borderBlocksPerLine = (((std::max(this->baseRows, this->baseCols) + interiorRun - 1) / interiorRun) + groupSize - 1) / groupSize;
         const int residentGroups = static_cast<int>(device.getInfo<CL_DEVICE_MAX_COMPUTE_UNITS>()) * residentGroupsPerUnit;
         const int borderBlocks = borderBlocksPerLine * 2 * borderSize * shiftGroups;
-        const int interiorSlots = 4 * borderBlocks <= residentGroups ? residentGroups - borderBlocks : residentGroups;
-        const int interiorTasks = ((this->baseRows + interiorRun - 1) / interiorRun) * ((this->baseCols - 2 * pad + interiorCols - 1) / interiorCols);
-        const int blocksPerGroup = std::min(interiorSlots / shiftGroups, (interiorTasks + groupSize - 1) / groupSize);
-        const int shiftInteriorBlocks = std::max(blocksPerGroup, 1) * shiftGroups;
+        const int shiftInteriorBlocks = LayoutInfo::interiorBlocksPerGroup(this->baseRows, this->baseCols, residentGroups, borderBlocks, groupSize) * shiftGroups;
         shiftSumsGlobal = cl::NDRange(static_cast<size_t>(shiftInteriorBlocks + borderBlocks) * groupSize);
 
         // prediction error tiles: 32 x 4 rows x (groupSize / 32) x 2 columns per workgroup, detection tiles are detectionTilePatches times wider
@@ -48,11 +45,11 @@ class WatermarkOCL final : public WatermarkBase {
         corrGroups = tilesFast * detectTilesSlow;
 
         // buffers shared across embed and detect (mode-exclusive buffers allocated lazily)
-        shiftSums = OclArray<uint64_t>::zeros(shiftSumsSize, rawQueue);
+        shiftSums = OclArray<uint64_t>::zeros(LayoutInfo::shiftSumsBufferSize, rawQueue);
         if constexpr (copyBorderRows)
             borderRowsCopy = OclArray<float>(borderCopyRows * this->baseCols, rawQueue);
         solverSystem = OclArray<uint64_t>(solverSystemSize, rawQueue);
-        sumSq = OclArray<uint64_t>::zeros(2, rawQueue);
+        sumSq = OclArray<uint64_t>::zeros(4, rawQueue);
 
         // shared prediction-solver kernels
         const cl::Buffer borderCopy = copyBorderRows ? borderRowsCopy.clBuffer() : cl::Buffer();
@@ -76,7 +73,15 @@ class WatermarkOCL final : public WatermarkBase {
     // grayscale embedding: computes watermark u and adds to luma
     void makeWatermark(const ImageBuffer& inputGrayImage, ImageOutputBuffer& output, const Layout outputLayout) override { embed(inputGrayImage, nullptr, output, outputLayout); }
 
-    // detection: correlation between image prediction error and watermark error
+    EmbedMark embedMark() const override { return EmbedMark(sumSq); }
+
+    uint64_t skippedEmbeds() const override {
+        uint64_t sums[4];
+        sumSq.toHost(sums);
+        return sums[3];
+    }
+
+    // compare the prediction errors of the image and the masked watermark
     float detectWatermark(const ImageBuffer& inputImage) override {
         ensureDetectReady();
         cl_utils::executeKernel(
@@ -101,7 +106,6 @@ class WatermarkOCL final : public WatermarkBase {
     static constexpr int maxShift = LayoutInfo::maxShift;
     static constexpr int numShifts = LayoutInfo::numShifts;
     static constexpr int borderSize = LayoutInfo::borderSize;
-    static constexpr int shiftSumsSize = LayoutInfo::shiftSumsSize;
     static constexpr int shiftGroups = LayoutInfo::shiftGroups;
     static constexpr int interiorCols = LayoutInfo::interiorCols;
     static constexpr int interiorRun = LayoutInfo::interiorRun;

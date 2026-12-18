@@ -69,7 +69,7 @@ struct TileOrientation {
     __device__ int2 operator()(const int x, const int y) const { return make_int2((swapAxes ? y : x) ^ mirrorX, (swapAxes ? x : y) ^ mirrorY); }
 };
 
-// The preview uses interleaved rows, watermark buffers use planar columns
+// the preview uses interleaved rows, watermark buffers use planar columns
 template <int CHANNELS>
 __global__ void orientRowMajorToColMajor(
     const uint8_t* __restrict__ src, uint8_t* __restrict__ rgbDst, float* __restrict__ grayDst, uint8_t* __restrict__ display, const int srcWidth, const int srcHeight, const int orientation) {
@@ -132,12 +132,12 @@ __global__ void orientRowMajorToColMajor(
     }
 }
 
-// The ChaCha20 start state of the watermark password (kernel argument)
+// the ChaCha20 start state of the watermark password (kernel argument)
 struct ChaChaState {
     uint32_t words[16];
 };
 
-// Generates the watermark: one ChaCha20 block per thread, 8 standard normal values (Box-Muller) rounded to half
+// generates the watermark: one ChaCha20 block per thread, 8 standard normal values (Box-Muller) rounded to half
 __global__ void generate_watermark(const ChaChaState baseState, __half* __restrict__ watermark, const int64_t numElements);
 
 // Box-Muller transform of (x1, x2) pairs of 24-bit random values, the transform of generate_watermark (tested against the CPU)

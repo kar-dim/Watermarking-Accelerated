@@ -356,7 +356,7 @@
     </ClCompile>
     <ClCompile Include="ImagePixelsAvx512.cpp">
       <EnableEnhancedInstructionSet>AdvancedVectorExtensions512</EnableEnhancedInstructionSet>
-      <!-- Keep AVX-512 code outside link-time optimization of the AVX2 callers -->
+      <!-- keep AVX-512 code outside link-time optimization of the AVX2 callers -->
       <WholeProgramOptimization>false</WholeProgramOptimization>
       <AdditionalOptions Condition="$(Configuration.StartsWith('EIGEN_'))">%(AdditionalOptions) -fno-lto</AdditionalOptions>
     </ClCompile>
@@ -491,7 +491,7 @@
     </ClInclude>
     <ClInclude Include="HostMemory.hpp" />
     <ClInclude Include="CheckedSize.hpp" />
-    <ClInclude Include="OutputFile.hpp" />
+    <ClInclude Include="include\OutputFile.hpp" />
     <ClInclude Include="ImageFileBuffer.hpp" />
     <ClInclude Include="ImageEigenOutputBuffer.hpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='CUDA_Debug|x64'">true</ExcludedFromBuild>

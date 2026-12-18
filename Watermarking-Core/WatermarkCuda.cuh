@@ -98,20 +98,16 @@ class WatermarkCuda final : public WatermarkBase {
         using L = MeShiftLayout<p>;
         // border lines summed in runs, one run per thread
         borderBlocksPerLine = (((std::max(this->baseRows, this->baseCols) + L::interiorRun - 1) / L::interiorRun) + shiftBlockSize - 1) / shiftBlockSize;
-        // inner blocks fit GPU capacity, border blocks run concurrently
         const int residentBlocks = static_cast<int>(cuda_utils::gridSizeMeCalculate(shiftSumsKernel(), shiftBlockSize));
         const int borderBlocks = borderBlocksPerLine * 2 * L::borderSize * L::shiftGroups;
-        const int interiorSlots = 4 * borderBlocks <= residentBlocks ? residentBlocks - borderBlocks : residentBlocks;
-        const int interiorTasks = ((this->baseRows + L::interiorRun - 1) / L::interiorRun) * ((this->baseCols - 2 * L::pad + L::interiorCols - 1) / L::interiorCols);
-        const int blocksPerGroup = std::min<int>(interiorSlots / L::shiftGroups, (interiorTasks + shiftBlockSize - 1) / shiftBlockSize);
-        shiftInteriorBlocks = std::max(blocksPerGroup, 1) * L::shiftGroups;
+        shiftInteriorBlocks = L::interiorBlocksPerGroup(this->baseRows, this->baseCols, residentBlocks, borderBlocks, shiftBlockSize) * L::shiftGroups;
         shiftSumsBlocks = shiftInteriorBlocks + borderBlocks;
-        // zeroed once, me_solve_system zeroes after read
-        shiftSums = CudaArray<uint64_t>::zeros(L::shiftSumsSize, stream);
+        // the solver clears the sums for the next image
+        shiftSums = CudaArray<uint64_t>::zeros(L::shiftSumsBufferSize, stream);
         if constexpr (L::copyBorderRows)
             borderRowsCopy = CudaArray<float>(L::borderCopyRows * this->baseCols, stream);
         solverSystem = CudaArray<uint64_t>(solverSystemSize, stream);
-        sumSq = CudaArray<uint64_t>::zeros(2, stream);
+        sumSq = CudaArray<uint64_t>::zeros(4, stream);
     }
 
     // RGB embedding: computes the strengthened watermark u from the luma (ME mask), then adds it to all channels of the 8-bit image
@@ -122,7 +118,15 @@ class WatermarkCuda final : public WatermarkBase {
     // grayscale embedding: computes the strengthened watermark u (ME mask), then adds it to the luma itself
     void makeWatermark(const ImageBuffer& inputGrayImage, ImageOutputBuffer& output, const Layout outputLayout) override { embed(inputGrayImage, nullptr, 1, output, outputLayout); }
 
-    // detection: correlation between the prediction error of the image and the prediction error of (mask * watermark)
+    EmbedMark embedMark() const override { return EmbedMark(sumSq); }
+
+    uint64_t skippedEmbeds() const override {
+        uint64_t sums[4];
+        sumSq.toHost(sums);
+        return sums[3];
+    }
+
+    // compare the prediction errors of the image and the masked watermark
     float detectWatermark(const ImageBuffer& inputImage) override {
         const cuda_utils::ScopedDevice binding(coefficients.getDeviceIndex());
         CUDA_CHECK(binding.status);

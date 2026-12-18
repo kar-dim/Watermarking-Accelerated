@@ -67,7 +67,7 @@ TEST_F(WatermarkTest, ImageBatchMatchesIsolatedDevicesForEmbedAndDetect) {
         std::ifstream file(path, std::ios::binary);
         return std::vector<char>(std::istreambuf_iterator<char>{file}, {});
     };
-    // Each GPU supplies its own baseline to allow for device-specific rounding
+    // each GPU supplies its own baseline to allow for device-specific rounding
     std::map<int, std::vector<std::vector<char>>> expected;
     std::map<int, std::vector<float>> correlations;
     const auto names = getAvailableDevices();

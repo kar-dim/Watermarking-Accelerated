@@ -4,7 +4,6 @@
 #include "../Watermarking-Core/EncodeOptions.hpp"
 #include "../Watermarking-Core/half_float.hpp"
 #include "../Watermarking-Core/ImagePixels.hpp"
-#include "../Watermarking-Core/OutputFile.hpp"
 #include "../Watermarking-Core/utils.hpp"
 #include "../Watermarking-Core/video_utils.hpp"
 #include "../Watermarking-Core/VideoProcessingContext.hpp"
@@ -31,6 +30,7 @@ extern "C" {
 #include "../Watermarking-Core/CudaStreamManager.hpp"
 #include "../Watermarking-Core/nvjpeg_utils.hpp"
 #endif
+#include "OutputFile.hpp"
 #include "WatermarkCore.hpp"
 #include "VideoBatch.hpp"
 #include <algorithm>
@@ -105,7 +105,7 @@ const fs::path flatImage = "samples/images/1080p_flat.png";
 // 720p.png stored rotated 90 degrees counter-clockwise with EXIF orientation 6
 const fs::path exifImage = "samples/images/720p_exif6.jpg";
 
-// Render digests in the form used by the published SHA-256 test vectors
+// render digests in the form used by the published SHA-256 test vectors
 std::string hexDigest(const std::array<uint8_t, 32>& digest) {
     std::ostringstream result;
     result << std::hex << std::setfill('0');
@@ -224,7 +224,7 @@ void forEachDevice(Check&& check) {
 }
 #endif
 
-// Wait for backend work before copying the embedded pixels to the host
+// wait for backend work before copying the embedded pixels to the host
 SessionPixelData embedAndRead(ImageSession* session) {
     embedImage(session);
     finish();
@@ -331,7 +331,7 @@ void writeOrientedJpeg(const fs::path& path, const std::vector<uint8_t>& display
     ASSERT_TRUE(output.write(reinterpret_cast<const char*>(jpeg.data()), static_cast<std::streamsize>(size)));
 }
 
-// Read the whole file for codec comparisons and destination-preservation checks
+// read the whole file for codec comparisons and destination-preservation checks
 std::vector<uint8_t> readBytes(const fs::path& path) {
     std::ifstream input(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
@@ -562,8 +562,9 @@ const fs::path& shortVideoFixture() {
     return fixture.path;
 }
 
-// Rawvideo rejects undersized packets without losing container framing
-void writeRawPacketFixture(const fs::path& path, const std::vector<bool>& corruptPackets, const std::initializer_list<std::pair<const char*, const char*>> metadata = {}) {
+// rawvideo rejects undersized packets without losing container framing
+void writeRawPacketFixture(
+    const fs::path& path, const std::vector<bool>& corruptPackets, const std::initializer_list<std::pair<const char*, const char*>> metadata = {}, const std::vector<bool>& flatPackets = {}) {
     using namespace video_utils;
     AVFormatContext* rawOutput = nullptr;
     checkAv(avformat_alloc_output_context2(&rawOutput, nullptr, "nut", path.string().c_str()), "Allocate packet fixture muxer");
@@ -588,8 +589,9 @@ void writeRawPacketFixture(const fs::path& path, const std::vector<bool>& corrup
         throw std::runtime_error("Allocate packet fixture packet");
     for (size_t index = 0; index < corruptPackets.size(); ++index) {
         checkAv(av_new_packet(packet.get(), corruptPackets[index] ? 1 : 96 * 64 * 3 / 2), "Allocate packet fixture pixels");
+        const bool flat = index < flatPackets.size() && flatPackets[index];
         for (int sample = 0; sample < packet->size; ++sample)
-            packet->data[sample] = static_cast<uint8_t>(64 + (sample % 128));
+            packet->data[sample] = static_cast<uint8_t>(flat ? 64 : 64 + (sample % 128));
         packet->pts = packet->dts = av_rescale_q(static_cast<int64_t>(index), AVRational{1, 30}, stream->time_base);
         packet->duration = av_rescale_q(1, AVRational{1, 30}, stream->time_base);
         packet->stream_index = stream->index;
@@ -600,7 +602,7 @@ void writeRawPacketFixture(const fs::path& path, const std::vector<bool>& corrup
     checkAv(avio_closep(&output->pb), "Close packet fixture output");
 }
 
-// Inspect the first decoded sample and transfer tag to verify HDR conversion
+// inspect the first decoded sample and transfer tag to verify HDR conversion
 std::pair<int, AVColorTransferCharacteristic> firstVideoLuma(const fs::path& path, video_utils::AVFramePtr* decoded = nullptr) {
     using namespace video_utils;
     AVFormatContext* rawInput = nullptr;
@@ -729,7 +731,7 @@ void expectFixturePlanes(const DecodedVideo& video, const int interval, const in
     }
 }
 
-// Collect per-frame correlations from the public detection log
+// collect per-frame correlations from the public detection log
 std::vector<float> capturedCorrelations(VideoSession* session, int& framesProcessed) {
     testing::internal::CaptureStdout();
     framesProcessed = detectVideo(session);
@@ -753,7 +755,7 @@ void setPortableReductionOverride(const bool enabled) {
 #endif
 }
 
-// Restore the caller's reduction override when a test leaves its scope
+// restore the caller's reduction override when a test leaves its scope
 class PortableReductionOverrideGuard {
     std::optional<std::string> original;
 
@@ -780,7 +782,7 @@ struct ReductionPathResult {
     float correlation = 0.0f;
 };
 
-// Compare both embedding and detection across OpenCL reduction paths
+// compare both embedding and detection across OpenCL reduction paths
 ReductionPathResult runReductionPath(const int order = defaultP) {
     ImageHandle reductionSession = createImageSession(defaultPassword, order, defaultPsnr);
     loadImage(reductionSession.get(), colorImage.string());
@@ -793,7 +795,7 @@ ReductionPathResult runReductionPath(const int order = defaultP) {
 #endif
 } // namespace
 
-// Give each test a loaded session and a temporary directory cleaned up afterward
+// give each test a loaded session and a temporary directory cleaned up afterward
 class WatermarkTest : public ::testing::Test {
   protected:
     ImageHandle session{nullptr};
@@ -902,7 +904,7 @@ TEST(VideoDeviceIdentityTest, SelectedOpenCLNvidiaDeviceCanOpenHostStagedNvenc) 
         GTEST_SKIP() << "No NVIDIA OpenCL GPU";
 }
 
-// Concurrent first use must publish complete programs for the active context
+// concurrent first use must publish complete programs for the active context
 TEST(OpenCLCacheTest, ConcurrentColdProgramBuildsShareAValidProgram) {
     initializeEnvironment(0);
     const auto owner = OclQueueManager::current();
@@ -1076,7 +1078,7 @@ TEST(OpenCLReductionTest, AvailableDevicesMatchForcedPortableResults) {
             }
             std::cout << devices[deviceIndex] << ": " << different << " changed pixels, max difference " << maxDifference << ", correlation difference "
                       << std::abs(selected.correlation - portable.correlation) << '\n';
-            // Different floating-point reduction trees can cross an 8-bit rounding
+            // different floating-point reduction trees can cross an 8-bit rounding
             // boundary, shift-sum references verify accuracy
             EXPECT_LE(maxDifference, 1) << devices[deviceIndex];
             EXPECT_NEAR(selected.correlation, portable.correlation, 1.0e-4f) << devices[deviceIndex];
@@ -1106,8 +1108,9 @@ TEST(OpenCLReductionTest, ShiftSumsMatchDoublePrecisionReferenceOnEveryDevice) {
                 const int pad = order / 2;
                 const int span = 2 * (order - 1) + 1;
                 const int numShifts = (span * span + 1) / 2;
+                const int numSlots = numShifts + 1;
                 const int borderSize = 4 * pad;
-                const int shiftSize = numShifts * (1 + 2 * borderSize);
+                const int shiftSize = numSlots * (1 + 2 * borderSize);
                 const int shiftGroups = order >= 9 ? 3 : (order >= 7 ? 2 : 1);
                 const int interiorCols = order >= 7 ? 2 : 1;
                 auto& manager = OclQueueManager::getInstance();
@@ -1123,7 +1126,8 @@ TEST(OpenCLReductionTest, ShiftSumsMatchDoublePrecisionReferenceOnEveryDevice) {
                         value = static_cast<float>(state >> 8) * (255.0f / 16777216.0f);
                     }
                     const OclArray<float> image(height, width, input.data(), manager.getQueueRaw());
-                    auto shifts = OclArray<uint64_t>::zeros(shiftSize, manager.getQueueRaw());
+                    // the extra slot holds the sample mean
+                    auto shifts = OclArray<uint64_t>::zeros(shiftSize + 1, manager.getQueueRaw());
                     OclArray<float> border(6 * pad * width, manager.getQueueRaw());
                     if (order >= 7) {
                         const auto copy = cl_utils::KernelBuilder(program, "me_copy_border_rows").args(image.clBuffer(), border.clBuffer(), width, height).build();
@@ -1135,41 +1139,59 @@ TEST(OpenCLReductionTest, ShiftSumsMatchDoublePrecisionReferenceOnEveryDevice) {
                     const int borderGroups = perLine * 2 * borderSize * shiftGroups;
                     const size_t available = manager.getDevice().getInfo<CL_DEVICE_LOCAL_MEM_SIZE>();
                     const size_t exactScratch = cl_utils::reductionMode(program) == cl_utils::ReductionMode::Subgroup
-                                                    ? cl_utils::reductionScratchBytes(program, "me_shift_sums", cl::NDRange(groupSize), numShifts)
+                                                    ? cl_utils::reductionScratchBytes(program, "me_shift_sums", cl::NDRange(groupSize), numSlots)
                                                     : static_cast<size_t>(17 * groupSize) * sizeof(float);
                     ASSERT_LE(exactScratch, available);
                     const auto kernel = cl_utils::KernelBuilder(program, "me_shift_sums")
                                             .args(image.clBuffer(), border.clBuffer(), shifts.clBuffer(), width, height, interior, perLine, cl::Local(exactScratch))
                                             .build();
                     manager.getQueue().enqueueNDRangeKernel(kernel, cl::NullRange, cl::NDRange((interior + borderGroups) * groupSize), cl::NDRange(groupSize));
-                    std::vector<uint64_t> actual(shiftSize);
+                    std::vector<uint64_t> actual(shiftSize + 1);
                     shifts.toHost(actual.data());
-                    const auto pixel = [&](const int row, const int col) { return static_cast<double>(input[std::clamp(col, 0, width - 1) * height + std::clamp(row, 0, height - 1)]); };
+                    int sampleSum = 0;
+                    for (int i = 1; i < 8; i += 2)
+                        for (int j = 1; j < 8; j += 2)
+                            sampleSum += static_cast<int>(input[((j * width) / 8) * height + (i * height) / 8] + 0.5f);
+                    const double center = (sampleSum + 8) / 16;
+                    EXPECT_EQ(actual[shiftSize], static_cast<uint64_t>(center));
+                    const auto pixel = [&](const int row, const int col) { return static_cast<double>(input[std::clamp(col, 0, width - 1) * height + std::clamp(row, 0, height - 1)]) - center; };
                     const auto borderCoord = [&](const int line, const int size) { return line < 2 * pad ? line - pad : size - 3 * pad + line; };
-                    int shift = 0;
-                    for (int dc = 0; dc < order; ++dc) {
-                        for (int dr = dc == 0 ? 0 : 1 - order; dr < order; ++dr, ++shift) {
-                            double reference = 0;
-                            for (int col = pad; col < width - pad; ++col)
-                                for (int row = pad; row < height - pad; ++row)
-                                    reference += pixel(row, col) * pixel(row + dr, col + dc);
-                            const auto compare = [&](const int index, const double sum) {
-                                const double expected = sum / (255.0 * 255.0);
-                                EXPECT_NEAR(static_cast<double>(actual[index]) * 1.0e-9, expected, std::max(2.0e-6, expected * 2.0e-6)) << "shift=" << shift << " index=" << index;
-                            };
-                            compare(shift, reference);
-                            for (int line = 0; line < borderSize; ++line) {
-                                double rowSum = 0, colSum = 0;
-                                const int row = borderCoord(line, height), col = borderCoord(line, width);
-                                for (int c = pad; c < width - pad; ++c)
-                                    rowSum += pixel(row, c) * pixel(row + dr, c + dc);
-                                for (int r = pad; r < height - pad; ++r)
-                                    colSum += pixel(r, col) * pixel(r + dr, col + dc);
-                                compare(numShifts + shift * borderSize + line, rowSum);
-                                compare(numShifts * (1 + borderSize) + shift * borderSize + line, colSum);
+                    // base the tolerance on absolute values because opposite signs can cancel
+                    const auto compare = [&](const int index, const double sum, const double magnitude) {
+                        const double value = static_cast<double>(static_cast<int64_t>(actual[index])) / 16384.0;
+                        EXPECT_NEAR(value, sum, 0.01 + magnitude * 2.0e-6) << "index=" << index;
+                    };
+                    const auto lineSums = [&](const int slot, const auto& term) {
+                        double sum = 0, magnitude = 0;
+                        for (int col = pad; col < width - pad; ++col)
+                            for (int row = pad; row < height - pad; ++row) {
+                                sum += term(row, col);
+                                magnitude += std::abs(term(row, col));
                             }
+                        compare(slot, sum, magnitude);
+                        for (int line = 0; line < borderSize; ++line) {
+                            double rowSum = 0, colSum = 0, rowMagnitude = 0, colMagnitude = 0;
+                            const int row = borderCoord(line, height), col = borderCoord(line, width);
+                            for (int c = pad; c < width - pad; ++c) {
+                                rowSum += term(row, c);
+                                rowMagnitude += std::abs(term(row, c));
+                            }
+                            for (int r = pad; r < height - pad; ++r) {
+                                colSum += term(r, col);
+                                colMagnitude += std::abs(term(r, col));
+                            }
+                            compare(numSlots + slot * borderSize + line, rowSum, rowMagnitude);
+                            compare(numSlots * (1 + borderSize) + slot * borderSize + line, colSum, colMagnitude);
                         }
-                    }
+                    };
+                    int shift = 0;
+                    for (int dc = 0; dc < order; ++dc)
+                        for (int dr = dc == 0 ? 0 : 1 - order; dr < order; ++dr, ++shift) {
+                            SCOPED_TRACE(std::format("shift={}", shift));
+                            lineSums(shift, [&](const int row, const int col) { return pixel(row, col) * pixel(row + dr, col + dc); });
+                        }
+                    SCOPED_TRACE("first order");
+                    lineSums(numShifts, pixel);
                 }
             }
         }
@@ -1178,7 +1200,7 @@ TEST(OpenCLReductionTest, ShiftSumsMatchDoublePrecisionReferenceOnEveryDevice) {
 #endif
 
 TEST_F(WatermarkTest, RejectsImagesSmallerThanPredictionWindow) {
-    // Minimal valid 2x2, 24-bit BMP: 54-byte header + 2 padded rows
+    // minimal valid 2x2, 24-bit BMP: 54-byte header + 2 padded rows
     std::array<uint8_t, 70> bmp{};
     bmp[0] = 'B';
     bmp[1] = 'M';
@@ -1365,6 +1387,8 @@ TEST_F(WatermarkTest, WrongPasswordFindsNoWatermark) {
 }
 
 TEST_F(WatermarkTest, FlatImagesStayUnchangedAndCarryNoWatermark) {
+    embedImage(session.get());
+    EXPECT_TRUE(embedAddedWatermark(session.get()));
     for (const int order : {3, 9}) {
         SCOPED_TRACE(order);
         ImageHandle flat = createImageSession(defaultPassword, order, defaultPsnr);
@@ -1372,6 +1396,11 @@ TEST_F(WatermarkTest, FlatImagesStayUnchangedAndCarryNoWatermark) {
         const SessionPixelData output = embedAndRead(flat.get());
         ASSERT_FALSE(output.pixels.empty());
         EXPECT_TRUE(std::ranges::all_of(output.pixels, [&](const uint8_t value) { return value == output.pixels.front(); }));
+        EXPECT_FALSE(embedAddedWatermark(flat.get()));
+        const fs::path saved = tempDir / std::format("flat_{}.png", order);
+        EXPECT_THROW(saveImageExact(flat.get(), saved.string()), std::runtime_error);
+        EXPECT_THROW(saveImage(flat.get(), saved.string()), std::runtime_error);
+        EXPECT_TRUE(fs::is_empty(tempDir));
         prepareDetectionImage(flat.get());
         const float correlation = detectEmbeddedBuffer(flat.get());
         EXPECT_TRUE(std::isfinite(correlation));
@@ -1504,7 +1533,7 @@ TEST_F(WatermarkTest, SupportsEveryDocumentedPredictionOrder) {
 
 TEST_F(WatermarkTest, RejectsUndocumentedPredictionOrder) { EXPECT_THROW(createImageSession(defaultPassword, 4, defaultPsnr), std::invalid_argument); }
 
-// A failed parameter or image update must leave the previous session usable
+// a failed parameter or image update must leave the previous session usable
 TEST_F(WatermarkTest, RejectedUpdatesPreserveAWorkingSession) {
     const auto before = embedAndRead(session.get());
     EXPECT_THROW(updateSessionParams(session.get(), 4, defaultPsnr), std::invalid_argument);
@@ -1523,7 +1552,7 @@ TEST_F(WatermarkTest, RejectedUpdatesPreserveAWorkingSession) {
     EXPECT_EQ(embedAndRead(session.get()).pixels, small.pixels);
 }
 
-// Output and detection buffers are valid only after their preparation step
+// output and detection buffers are valid only after their preparation step
 TEST_F(WatermarkTest, UnpreparedAndStaleBuffersReportErrors) {
     auto unloaded = createImageSession(defaultPassword, defaultP, defaultPsnr);
     EXPECT_THROW(embedImage(unloaded.get()), std::logic_error);
@@ -1540,7 +1569,7 @@ TEST_F(WatermarkTest, UnpreparedAndStaleBuffersReportErrors) {
     EXPECT_THROW(getSessionPreviewFormat(session.get()), std::logic_error);
 }
 
-// Exercise size limits without attempting enormous allocations
+// exercise size limits without attempting enormous allocations
 TEST(BufferSizeTest, RejectsOverflowBeforeAllocating) {
     using namespace InternalUtils;
     EXPECT_EQ(checkedElements(3840, 2160, 4), 33177600);
@@ -1561,7 +1590,7 @@ TEST(BufferSizeTest, RejectsOverflowBeforeAllocating) {
 }
 
 #if defined(_USE_CUDA_)
-// A constructor that fails during upload must return its allocation to the pool
+// a constructor that fails during upload must return its allocation to the pool
 TEST(CudaBufferTest, FailedUploadReturnsItsAllocationToThePool) {
     initializeEnvironment(0);
     auto& manager = CudaStreamManager::getInstance();
@@ -1589,7 +1618,7 @@ TEST(CudaBufferTest, FailedUploadReturnsItsAllocationToThePool) {
 #endif
 
 #if defined(_USE_GPU_)
-// Live handles keep their owning device when another device is selected
+// live handles keep their owning device when another device is selected
 TEST_F(WatermarkTest, DeviceSwitchKeepsLiveSessionAndExportOwners) {
     if (getAvailableDevices().size() < 2)
         GTEST_SKIP() << "Requires two GPUs";
@@ -1726,7 +1755,7 @@ TEST_F(WatermarkTest, PreservesTheAlphaChannelWhenSaving) {
     ASSERT_TRUE(fs::exists(exportedSaved));
 
     for (const fs::path& output : {saved, exportedSaved}) {
-        // Reloading must preserve every alpha byte and keep the watermark detectable
+        // reloading must preserve every alpha byte and keep the watermark detectable
         ImageHandle reloaded = createImageSession(defaultPassword, defaultP, defaultPsnr);
         loadImage(reloaded.get(), output.string(), true);
         const OriginalPixelData result = takeOriginalPixelData(reloaded.get());
@@ -1763,7 +1792,7 @@ TEST(EigenPredictionTest, VectorRemaindersMatchClampedReferenceCalculations) {
             SCOPED_TRACE(std::format("p={} {}x{}", p, width, height));
             Eigen::ArrayXXf image(height, width), watermark(height, width);
             uint32_t state = 0x3456789a;
-            // Integer pixels keep these products and column sums exact in float
+            // integer pixels keep these products and column sums exact in float
             for (int i = 0; i < image.size(); ++i) {
                 state = (state * 1664525u) + 1013904223u;
                 image(i) = static_cast<float>(32 + ((state >> 24) % 192));
@@ -1887,7 +1916,7 @@ TEST_F(WatermarkTest, GpuDetectionMatchesTheRecordedCorrelationsOnEveryDevice) {
         {9,   9,   3, +0.2024214f, +0.2739380f},
         {9,   9,   5, +0.3126046f, +0.3606846f},
         {9,   9,   7, +0.3091328f, +0.3835911f},
-        {9,   9,   9, +0.1497022f, +0.1026908f},
+        {9,   9,   9, +0.1513597f, +0.0974887f},
         {17,  31,  3, -0.0150238f, +0.0928999f},
         {17,  31,  5, +0.0001131f, +0.1042330f},
         {17,  31,  7, +0.0298941f, +0.1315140f},
@@ -1934,6 +1963,37 @@ TEST_F(WatermarkTest, GpuDetectionMatchesTheRecordedCorrelationsOnEveryDevice) {
             embedImage(image.get());
             prepareDetectionImage(image.get());
             EXPECT_NEAR(detectEmbeddedBuffer(image.get()), r.embedded, 1.0e-5f);
+        }
+    }
+}
+
+// rounding can hide the difference between 250 and 251 from the solver
+TEST_F(WatermarkTest, GpuEmbedsBrightLowContrastImagesOnEveryDevice) {
+    constexpr int width = 1920, height = 1080;
+    const fs::path input = tempDir / "bright_low_contrast.pgm";
+    {
+        std::vector<char> pixels(static_cast<size_t>(width) * height);
+        uint32_t state = 7;
+        for (char& pixel : pixels) {
+            state = (state * 1664525u) + 1013904223u;
+            pixel = static_cast<char>(250 + (state >> 31));
+        }
+        std::ofstream output(input, std::ios::binary);
+        output << "P5\n" << width << ' ' << height << "\n255\n";
+        ASSERT_TRUE(output.write(pixels.data(), static_cast<std::streamsize>(pixels.size())));
+    }
+    const auto devices = getAvailableDevices();
+    ASSERT_FALSE(devices.empty());
+    for (size_t deviceIndex = 0; deviceIndex < devices.size(); ++deviceIndex) {
+        ASSERT_TRUE(initializeEnvironment(static_cast<int>(deviceIndex))) << devices[deviceIndex];
+        for (const int p : {7, 9}) {
+            SCOPED_TRACE(std::format("{} p={}", devices[deviceIndex], p));
+            ImageHandle image = createImageSession(defaultPassword, p, 40.0f);
+            loadImage(image.get(), input.string());
+            embedImage(image.get());
+            EXPECT_TRUE(embedAddedWatermark(image.get()));
+            prepareDetectionImage(image.get());
+            EXPECT_GT(detectEmbeddedBuffer(image.get()), 0.8f);
         }
     }
 }
@@ -2038,7 +2098,7 @@ TEST_F(WatermarkTest, RgbaPreviewMatchesSavedPixelsAndPreservesPadding) {
 }
 
 // EXIF orientations load upright, matching orientation 1 pixels and preview
-// The image is 8x8 blocks of one color, exact in a quality 100 4:4:4 JPEG
+// the image is 8x8 blocks of one color, exact in a quality 100 4:4:4 JPEG
 TEST_F(WatermarkTest, ExifOrientationsLoadUpright) {
     // the fixture session belongs to device 0, every device gets its own sessions
     session.reset();
@@ -2150,7 +2210,7 @@ TEST_F(WatermarkTest, RejectsHighBitDepthImages) {
 }
 
 // JPEG decoding matches libjpeg reference within +-3 rounding tolerance
-// The odd size has partial chroma blocks
+// the odd size has partial chroma blocks
 TEST_F(WatermarkTest, LoadsJpegVariantsLikeLibjpeg) {
 #if defined(_USE_CUDA_)
     constexpr int tolerance = 3;
@@ -2296,7 +2356,7 @@ std::array<float, 3> hdrReference(const uint16_t y, const std::array<float, 2>& 
 float reference709Luma(const std::array<float, 3>& rgb) { return std::fma(0.2126f, rgb[0], std::fma(0.7152f, rgb[1], 0.0722f * rgb[2])); }
 } // namespace
 
-// The GPU HDR conversion matches the CPU transcription of the contract: bilinear chroma at the siting (edges replicated), tonemapping per pixel,
+// the GPU HDR conversion matches the CPU transcription of the contract: bilinear chroma at the siting (edges replicated), tonemapping per pixel,
 // zimg's 2:1 bilinear chroma filter and rounding. The 34x18 frame has partial GPU tiles
 TEST(GpuHdrTest, MatchesTheHdrContractForColoredPixelsPeaksAndChromaSitings) {
     constexpr int width = 34, height = 18, pixels = width * height, chromaWidth = width / 2, chromaHeight = height / 2;
@@ -3405,7 +3465,7 @@ TEST_F(WatermarkTest, OpenCLUnsupportedHdrFormatsKeepSoftwareToneMapping) {
     for (const auto transfer : {AVCOL_TRC_ARIB_STD_B67, AVCOL_TRC_SMPTE2084}) {
         const auto input = tempDir / std::format("hdr-fallback-{}.mkv", static_cast<int>(transfer));
         const auto range = transfer == AVCOL_TRC_SMPTE2084 ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-        writeVideoFixture(input, true, transfer, false, nullptr, AV_PIX_FMT_NONE, range);
+        writeVideoFixture(input, true, transfer, true, nullptr, AV_PIX_FMT_NONE, range, {}, false, {64, 36});
         auto settings = makeVideoSettings(input.string());
         settings.useHwDecoder = true;
         settings.encodeOptions = "-c:v ffv1";
@@ -3413,7 +3473,7 @@ TEST_F(WatermarkTest, OpenCLUnsupportedHdrFormatsKeepSoftwareToneMapping) {
         auto video = initVideo(settings);
         EXPECT_FALSE(video->useHwDecoder);
         EXPECT_FALSE(video->isHdr);
-        ASSERT_EQ(embedVideo(video.get()), 1);
+        ASSERT_EQ(embedVideo(video.get()), 100);
         video.reset();
         EXPECT_EQ(firstVideoLuma(settings.encodeOutputPath).second, AVCOL_TRC_BT709);
     }
@@ -3601,7 +3661,7 @@ TEST_F(WatermarkTest, HardwareDecoderKeepsSdr422And444ChromaOrFallsBack) {
 #endif
 
 #if defined(_USE_CUDA_)
-// Exercise Blackwell's 4:2:2 surface layouts without requiring an NVDEC engine that can decode 4:2:2: NV12 for a 4:2:0 output, NV16 to keep the chroma
+// exercise Blackwell's 4:2:2 surface layouts without requiring an NVDEC engine that can decode 4:2:2: NV12 for a 4:2:0 output, NV16 to keep the chroma
 TEST(CudaVideoTest, Converts422SurfacesToNv12OrNv16OnTheGpu) {
     using namespace video_utils;
     ASSERT_TRUE(initializeEnvironment(0));
@@ -3768,7 +3828,7 @@ TEST_F(WatermarkTest, CpuDecodedFramesReachNvencThroughCudaSurfaces) {
 }
 #endif
 
-// Software encoders keep the SDR chroma resolution: 8-bit and 10-bit sources give exact 8-bit chroma (the 10-bit fixture samples are multiples of 4),
+// software encoders keep the SDR chroma resolution: 8-bit and 10-bit sources give exact 8-bit chroma (the 10-bit fixture samples are multiples of 4),
 // skipped frames keep their luma, the range survives and detection reads the 4:2:2/4:4:4 luma without converting it
 TEST_F(WatermarkTest, SoftwareEncodersKeepSdrChromaResolution) {
     constexpr int interval = 7;
@@ -3857,7 +3917,7 @@ TEST_F(WatermarkTest, OddDimensionsNeedAMatchingChromaLayout) {
 
 #if defined(_USE_GPU_)
 // 4:2:2 and 4:4:4 sources with the default hardware encoder: NVENC CUDA surfaces keep the chroma when the GPU encodes it (a failed open retries with 4:2:0),
-// D3D11/QSV tries YUY2/AYUV surfaces, every required conversion is reported
+// d3D11/QSV tries YUY2/AYUV surfaces, every required conversion is reported
 TEST_F(WatermarkTest, HardwareEncodingKeepsOrReportsTheChroma) {
     session.reset();
     const auto devices = getAvailableDevices();
@@ -4099,7 +4159,7 @@ TEST_F(WatermarkTest, ReencodedVideoDropsSourceStatisticsAndKeepsDescriptiveTags
     EXPECT_STREQ(av_dict_get(tags, "language", nullptr, 0)->value, "eng");
 }
 
-// A muxer header failure must preserve the destination and remove temporary output
+// a muxer header failure must preserve the destination and remove temporary output
 TEST_F(WatermarkTest, FailedVideoHeaderPreservesExistingOutput) {
     const fs::path output = tempDir / "existing.mp4";
     const std::string sentinel = "existing destination must survive";
@@ -4117,7 +4177,7 @@ TEST_F(WatermarkTest, FailedVideoHeaderPreservesExistingOutput) {
     EXPECT_EQ(std::distance(fs::directory_iterator(tempDir), fs::directory_iterator{}), 1);
 }
 
-// A minimal WAV exercises missing-video validation without an external fixture
+// a minimal WAV exercises missing-video validation without an external fixture
 TEST_F(WatermarkTest, AudioOnlyInputReportsNoVideo) {
     const fs::path input = tempDir / "audio.wav";
     std::array<uint8_t, 844> wave{};
@@ -4148,7 +4208,7 @@ TEST_F(WatermarkTest, AudioOnlyInputReportsNoVideo) {
     EXPECT_THROW(initVideo(makeVideoSettings(input.string())), std::runtime_error);
 }
 
-// An existing directory forces replacement to fail and tests destructor cleanup
+// an existing directory forces replacement to fail and tests destructor cleanup
 TEST_F(WatermarkTest, OutputReplacementFailurePreservesTheDestinationAndCleansTemporaryFiles) {
     const fs::path destination = tempDir / "existing-directory.mp4";
     fs::create_directory(destination);
@@ -4173,7 +4233,7 @@ TEST_F(WatermarkTest, OutputReplacementFailurePreservesTheDestinationAndCleansTe
 TEST_F(WatermarkTest, ReplacesExistingMp4OnlyAfterFaststartFinalization) {
     const auto input = tempDir / "input.mkv";
     const auto output = tempDir / "existing.mp4";
-    writeVideoFixture(input, false, AVCOL_TRC_BT709);
+    writeVideoFixture(input, false, AVCOL_TRC_BT709, true, nullptr, AV_PIX_FMT_NONE, AVCOL_RANGE_MPEG, {}, false, {64, 36});
     {
         std::ofstream sentinel(output);
         sentinel << "old destination";
@@ -4182,31 +4242,34 @@ TEST_F(WatermarkTest, ReplacesExistingMp4OnlyAfterFaststartFinalization) {
     settings.encodeOptions = "-c:v libx264 -preset ultrafast -movflags +faststart";
     settings.encodeOutputPath = output.string();
     auto video = initVideo(settings);
-    ASSERT_EQ(embedVideo(video.get()), 1);
+    ASSERT_EQ(embedVideo(video.get()), 100);
     video.reset();
-    EXPECT_NEAR(firstVideoLuma(output).first, 128, 1);
+    EXPECT_EQ(decodeVideoPlanes(output).frames.size(), 100);
     EXPECT_EQ(std::distance(fs::directory_iterator(tempDir), fs::directory_iterator{}), 2);
 }
 
-// Equivalent HDR samples should produce matching SDR output at both input depths
+// equivalent HDR samples should produce matching SDR output at both input depths
 TEST_F(WatermarkTest, ToneMapsBothEightAndTenBitPqAndHlg) {
+    const auto embedFirstLuma = [&](const fs::path& input, const AVColorTransferCharacteristic transfer, const bool deep) {
+        const auto output = tempDir / std::format("sdr-{}-{}.mkv", static_cast<int>(transfer), deep);
+        writeVideoFixture(input, deep, transfer, true, nullptr, AV_PIX_FMT_NONE, AVCOL_RANGE_MPEG, {}, true, {64, 36});
+        auto settings = makeVideoSettings(input.string());
+        settings.encodeOptions = "-c:v ffv1";
+        settings.encodeOutputPath = output.string();
+        auto video = initVideo(settings);
+        EXPECT_EQ(embedVideo(video.get()), 100);
+        video.reset();
+        const auto [sample, tag] = firstVideoLuma(output);
+        EXPECT_EQ(tag, AVCOL_TRC_BT709);
+        return sample;
+    };
+    // if HDR conversion is skipped, the result matches this SDR sample
+    const int unconverted = embedFirstLuma(tempDir / "sdr-reference.mkv", AVCOL_TRC_BT709, false);
     for (const auto transfer : {AVCOL_TRC_SMPTE2084, AVCOL_TRC_ARIB_STD_B67}) {
         std::array<int, 2> luma{};
-        for (const bool deep : {false, true}) {
-            const auto input = tempDir / std::format("hdr-{}-{}.mkv", static_cast<int>(transfer), deep);
-            const auto output = tempDir / std::format("sdr-{}-{}.mkv", static_cast<int>(transfer), deep);
-            writeVideoFixture(input, deep, transfer);
-            auto settings = makeVideoSettings(input.string());
-            settings.encodeOptions = "-c:v ffv1";
-            settings.encodeOutputPath = output.string();
-            auto video = initVideo(settings);
-            ASSERT_EQ(embedVideo(video.get()), 1);
-            video.reset();
-            const auto [sample, tag] = firstVideoLuma(output);
-            EXPECT_EQ(tag, AVCOL_TRC_BT709);
-            luma[deep ? 1 : 0] = sample;
-        }
-        EXPECT_NE(luma[0], 128) << "HDR samples require an actual conversion before SDR tagging";
+        for (const bool deep : {false, true})
+            luma[deep ? 1 : 0] = embedFirstLuma(tempDir / std::format("hdr-{}-{}.mkv", static_cast<int>(transfer), deep), transfer, deep);
+        EXPECT_NE(luma[0], unconverted) << "HDR samples require an actual conversion before SDR tagging";
         EXPECT_NEAR(luma[0], luma[1], 1) << "transfer " << static_cast<int>(transfer);
     }
 }
@@ -4259,7 +4322,7 @@ TEST(VideoMuxTest, EmptyAudioStreamDoesNotRetainTheWholeVideo) {
         ASSERT_GE(av_interleaved_write_frame(output.get(), packet.get()), 0);
     }
     avio_flush(output->pb);
-    // Most packets should be written before the trailer, even with the default limit
+    // most packets should be written before the trailer, even with the default limit
     EXPECT_GT(avio_tell(output->pb) - headerBytes, 10000000);
     EXPECT_GE(av_write_trailer(output.get()), 0);
     uint8_t* bytes = nullptr;
@@ -4321,6 +4384,39 @@ class RecordingVideoObserver : public VideoObserver {
             stop.request_stop();
     }
 };
+
+TEST_F(WatermarkTest, FlatVideoFramesWarnAndAllFlatVideosFail) {
+    const fs::path input = tempDir / "fade.nut";
+    const fs::path output = tempDir / "fade.mkv";
+    writeRawPacketFixture(input, std::vector<bool>(5, false), {}, {true, true, false, false, false});
+    RecordingVideoObserver observer;
+    auto settings = makeVideoSettings(input.string());
+    settings.encodeOptions = "-c:v ffv1";
+    settings.encodeOutputPath = output.string();
+    settings.observer = &observer;
+    auto session = initVideo(settings);
+    EXPECT_EQ(embedVideo(session.get()), 5);
+    session.reset();
+    EXPECT_TRUE(std::ranges::any_of(observer.messages, [](const std::string& line) {
+        return line.find("Warning: 2 of the 5 frames selected for watermarking had too little variation in brightness") != std::string::npos;
+    }));
+
+    const std::string sentinel = "old destination";
+    {
+        std::ofstream file(output, std::ios::binary);
+        file << sentinel;
+    }
+    writeRawPacketFixture(input, std::vector<bool>(3, false), {}, std::vector<bool>(3, true));
+    session = initVideo(settings);
+    try {
+        embedVideo(session.get());
+        FAIL() << "A video without any watermarked frame must fail";
+    } catch (const std::runtime_error& error) { EXPECT_NE(std::string_view(error.what()).find("variation in brightness"), std::string_view::npos) << error.what(); }
+    session.reset();
+    const auto bytes = readBytes(output);
+    EXPECT_EQ(std::string(bytes.begin(), bytes.end()), sentinel);
+    EXPECT_EQ(std::distance(fs::directory_iterator(tempDir), fs::directory_iterator{}), 2);
+}
 
 TEST(VideoObserverTest, ValidatesSoftwareAndHardwareChoicesWithoutOpeningFiles) {
     EXPECT_NO_THROW(validateVideoEncoderOptions("-c:v libx265 -crf 20", false));
@@ -4910,7 +5006,7 @@ TEST_F(WatermarkTest, EigenRejectsHardwareVideoEncodingBeforeOpeningInput) {
 }
 #endif
 
-// Repair invalid DTS values without changing timestamps that are already valid
+// repair invalid DTS values without changing timestamps that are already valid
 TEST(VideoTimestampTest, RepairsOnlyInvalidDecodeTimestamps) {
     int64_t lastDts = AV_NOPTS_VALUE;
     AVPacket packet{};
@@ -5086,7 +5182,7 @@ TEST(VideoMuxTest, ConvertsTextSubtitlesAndDropsEventsItCannotConvert) {
     EXPECT_FALSE(error.empty());
 }
 
-// Encoder option parsing keeps codec options separate from pipeline-owned settings
+// encoder option parsing keeps codec options separate from pipeline-owned settings
 TEST(EncodeOptionsTest, ExtractsTheEncoderAndForwardsTheRest) {
     const video_utils::ParsedEncodeOptions parsed = video_utils::parseEncodeOptions("-c:v libx265 -preset fast -crf 23");
     EXPECT_EQ(parsed.codecName, "libx265");
@@ -5250,7 +5346,7 @@ TEST_F(WatermarkTest, RejectsAlphaToBmpOrJpegTwoChannelPngAndMissingFilenameExte
         FAIL() << "Expected exception for 2-channel grayscale+alpha image";
     } catch (const std::runtime_error& error) { EXPECT_NE(std::string_view(error.what()).find("2-channel"), std::string_view::npos) << error.what(); }
 
-    // Parent folder containing a dot must not be treated as the filename extension
+    // parent folder containing a dot must not be treated as the filename extension
     const fs::path dottedDir = tempDir / "folder.v1";
     fs::create_directories(dottedDir);
     const fs::path bmpInput = dottedDir / "sample.bmp";

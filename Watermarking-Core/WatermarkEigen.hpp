@@ -45,6 +45,7 @@ class WatermarkEigen final : public WatermarkBase {
     // RGB embedding: compute watermark from luma, flat images copied unchanged
     void makeWatermark(const ImageBuffer& inputGrayImage, const ImageOutputBuffer& inputImage, ImageOutputBuffer& output) override {
         const auto scale = computeStrengthenedWatermark(inputGrayImage.getGray());
+        recordEmbed(scale.has_value());
         if (!output.matches(baseRows, baseCols, true))
             output = ImageOutputBuffer(EigenArrayU8RGB{Gray8(baseRows, baseCols), Gray8(baseRows, baseCols), Gray8(baseRows, baseCols)});
         const auto& rgbIn = inputImage.getRGB();
@@ -67,6 +68,7 @@ class WatermarkEigen final : public WatermarkBase {
     void makeWatermark(const ImageBuffer& inputGrayImage, ImageOutputBuffer& output, const Layout outputLayout) override {
         const auto& gray = inputGrayImage.getGray();
         const auto scale = computeStrengthenedWatermark(gray);
+        recordEmbed(scale.has_value());
         const float strength = scale.value_or(0.0f);
         const bool rowMajor = outputLayout == Layout::RowMajor;
         const int outRows = rowMajor ? baseCols : baseRows;
@@ -114,7 +116,11 @@ class WatermarkEigen final : public WatermarkBase {
         }
     }
 
-    // detection: correlation between image prediction error and watermark error
+    EmbedMark embedMark() const override { return EmbedMark(addedWatermark); }
+
+    uint64_t skippedEmbeds() const override { return skipped; }
+
+    // compare the prediction errors of the image and the masked watermark
     float detectWatermark(const ImageBuffer& inputImage) override {
         const auto& image = inputImage.getGray();
         if (!predictionData.computeCoefficients(image.data()))
@@ -181,6 +187,13 @@ class WatermarkEigen final : public WatermarkBase {
 
   private:
     using Gray8 = Eigen::Array<uint8_t, Eigen::Dynamic, Eigen::Dynamic>;
+    bool addedWatermark = false;
+    uint64_t skipped = 0;
+
+    void recordEmbed(const bool added) {
+        addedWatermark = added;
+        skipped += !added;
+    }
 
     // unscaled watermark |e| * w
     ArrayXXf u;
@@ -284,7 +297,7 @@ class WatermarkEigen final : public WatermarkBase {
                 store(error + row, sums[0]);
             }
 #if defined(__AVX512F__)
-            // Neighbor loads extend beyond the output rows, even in the narrow cleanup
+            // neighbor loads extend beyond the output rows, even in the narrow cleanup
             if (row + Avx2::lanes <= vectorEnd) {
                 Avx2::Vec sums[chains];
                 sums[0] = Avx2::load(source + row);

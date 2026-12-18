@@ -141,7 +141,7 @@ void WatermarkingUI::createVideoTab() {
     videoPreview = new QLabel("Processing preview will appear here", videoPage);
     videoPreview->setObjectName("imageCanvas");
     videoPreview->setAlignment(Qt::AlignCenter);
-    // A refreshed pixmap must not keep raising the label's requested size
+    // a refreshed pixmap must not keep raising the label's requested size
     videoPreview->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     videoPreview->setMinimumSize(400, 180);
     layout->addWidget(videoPreview, 1);
@@ -250,7 +250,7 @@ void WatermarkingUI::probeVideoInput() {
     videoProbeWorker = worker;
     connect(worker, &QThread::finished, this, [this, worker] {
         worker->wait();
-        // The input may have changed while this probe was running
+        // the input may have changed while this probe was running
         if (!worker->cancelled() && videoInput->text().trimmed() == worker->path()) {
             if (!worker->error().isEmpty()) {
                 videoInfo->setText(worker->error());

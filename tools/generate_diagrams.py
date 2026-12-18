@@ -151,7 +151,7 @@ class Flowchart:
         self.parts.append('</g>')
 
     def link(self, points, *, color=LINE, arrow=True, dashed=False):
-        # Round bends without changing the requested route or its endpoints
+        # round bends without changing the requested route or its endpoints
         commands = [f'M {points[0][0]} {points[0][1]}']
         for index, (x, y) in enumerate(points[1:-1], 1):
             px, py = points[index - 1]
@@ -186,7 +186,7 @@ class Flowchart:
         self.text(44, y, value, color=color, size=size)
 
     def svg(self):
-        # Group names sit above crossing wires and use the group's own background
+        # group names sit above crossing wires and use the group's own background
         headers = []
         for x, y, width, label, color, note in self.group_headers:
             headers.append(self._rect(x + 13, y + 14, len(label) * 10 + 36, 29, fill=tint(color, 0.035), radius=4))
@@ -347,7 +347,7 @@ def video_architecture():
     chart.link([(340, 596), (340, 654)])
     chart.link([(340, 740), (340, 798)])
     chart.link([(562, 841), (614, 841), (614, 724), (664, 724)], color=VIOLET)
-    # Auxiliary packets bypass the watermark work and share the same queue
+    # auxiliary packets bypass the watermark work and share the same queue
     chart.link([(562, 405), (760, 405), (760, 660)], color=VIOLET)
     chart.link([(856, 724), (900, 724), (900, 414), (970, 414)], color=VIOLET)
     chart.link([(1060, 462), (1060, 534)])
@@ -367,7 +367,7 @@ def video_architecture():
     chart.node(118, 798, 444, 86, "Hand off an owned frame", "GPU surface or CPU buffer")
     chart.text(78, 940, "Decode continues while the encoder works.", size=18, color=MUTED)
 
-    # Stacked outlines distinguish this shared queue from a processing step
+    # stacked outlines distinguish this shared queue from a processing step
     chart.rect(656, 652, 192, 128, fill=tint(VIOLET), stroke=VIOLET, radius=11,
                extra=' stroke-opacity="0.25"')
     chart.rect(660, 656, 192, 128, fill=tint(VIOLET), stroke=VIOLET, radius=11,

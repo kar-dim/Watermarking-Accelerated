@@ -9,7 +9,7 @@
  *  \brief  Safe arithmetic checks and overflow guards for buffer and media dimensions
  *  \author Dimitris Karatzas
  */
-// Shared size checks for host buffers, GPU allocations and media dimensions
+// shared size checks for host buffers, GPU allocations and media dimensions
 namespace InternalUtils {
 // check multiplication before computing allocation sizes
 inline size_t checkedProduct(const size_t a, const size_t b) {
@@ -18,7 +18,7 @@ inline size_t checkedProduct(const size_t a, const size_t b) {
     return a * b;
 }
 
-// Memory pools round allocations up to a representable power of two
+// memory pools round allocations up to a representable power of two
 inline size_t checkedPowerOfTwo(const size_t bytes) {
     constexpr size_t largest = size_t{1} << (std::numeric_limits<size_t>::digits - 1);
     if (bytes > largest)
@@ -26,7 +26,7 @@ inline size_t checkedPowerOfTwo(const size_t bytes) {
     return std::bit_ceil(bytes);
 }
 
-// Kernels use signed int indices and add padding/alignment to their launch sizes
+// kernels use signed int indices and add padding/alignment to their launch sizes
 inline int checkedElements(const int rows, const int cols, const int channels = 1) {
     if (rows < 0 || cols < 0 || channels <= 0)
         throw std::invalid_argument("Invalid buffer dimensions");
@@ -37,14 +37,14 @@ inline int checkedElements(const int rows, const int cols, const int channels = 
     return static_cast<int>(count);
 }
 
-// Allow room for RGBA expansion before decoding an image
+// allow room for RGBA expansion before decoding an image
 inline void checkImageDimensions(const unsigned int rows, const unsigned int cols) {
     if (rows == 0 || cols == 0 || rows > static_cast<unsigned int>(std::numeric_limits<int>::max()) || cols > static_cast<unsigned int>(std::numeric_limits<int>::max()))
         throw std::invalid_argument("Invalid image dimensions");
     checkedElements(static_cast<int>(rows), static_cast<int>(cols), 4);
 }
 
-// Include row padding when validating a video plane's index range
+// include row padding when validating a video plane's index range
 inline void checkVideoPitch(const int rows, const int rowBytes, const int pitchBytes) {
     if (rows <= 0 || rowBytes <= 0 || pitchBytes < rowBytes)
         throw std::invalid_argument("Invalid video plane stride");

@@ -26,7 +26,7 @@ class BenchmarkWorker : public QThread {
     }
 
   signals:
-    // Signals emitted to report benchmark progress, intermediate results, and final score
+    // signals emitted to report benchmark progress, intermediate results, and final score
     void resultReady(const QImage& img, const int p, const float psnr, const double embedTime, const double detectTime, const double embedFps, const double detectFps, const QString& fileName,
         const float correlation);
     void progressUpdated(const int currentStep, const int totalSteps);
@@ -34,15 +34,15 @@ class BenchmarkWorker : public QThread {
     void benchmarkCanceled();
 
   protected:
-    // Background benchmark loop testing all combinations of p and PSNR
+    // background benchmark loop testing all combinations of p and PSNR
     void run() override;
 
   private:
-    // Sweep values for window size p and target embedding PSNR
+    // sweep values for window size p and target embedding PSNR
     static constexpr std::array<int, 4> pValues{3, 5, 7, 9};
     static constexpr std::array<float, 6> psnrValues{10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f};
 
-    // Temporary directory containing extracted sample images for benchmark
+    // temporary directory containing extracted sample images for benchmark
     QTemporaryDir tempDir;
     QString inputFolder;
     int deviceIndex;

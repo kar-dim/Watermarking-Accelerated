@@ -224,7 +224,7 @@ LibavLogScope::~LibavLogScope() {
 }
 
 void attachLibavLog(AVCodecContext* context) {
-    // Frame-threaded codecs copy opaque into their worker contexts
+    // frame-threaded codecs copy opaque into their worker contexts
     if (context && !context->opaque && activeLogTarget)
         context->opaque = const_cast<VideoSession*>(activeLogTarget->session);
 }
@@ -244,7 +244,7 @@ void reportProgress(VideoSession* s, const VideoState state, const bool force, c
     const auto now = std::chrono::steady_clock::now();
     auto& progress = s->progress;
     progress.state = state;
-    // Keep a timestamp origin for streams that do not report a start time
+    // keep a timestamp origin for streams that do not report a start time
     if (frame && s->progressOrigin == AV_NOPTS_VALUE)
         s->progressOrigin = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : frame->pts;
     if (!force && now - s->lastProgress < std::chrono::milliseconds(150))
@@ -404,13 +404,13 @@ void renderPreview(VideoSession* s, const AVFrame* original, const bool encoded,
     } else {
 #if defined(_USE_CUDA_)
         const auto stream = CudaStreamManager::getInstance().getComputeStream();
-        // Read back only thumbnail pixels, full-size frames stay on the GPU
+        // read back only thumbnail pixels, full-size frames stay on the GPU
         cuda_utils::launchVideoPreview(frame->data[0], frame->data[1], params.interleaved ? frame->data[1] + 1 : frame->data[2], preview.pixels.data(), params, stream);
         CUDA_CHECK(cudaMemcpyAsync(preview.host->get(), preview.pixels.data(), bytes, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
 #elif defined(_USE_OPENCL_)
         auto& manager = OclQueueManager::getInstance();
-        // Encoder copies can still be pending when the preview reads the frame
+        // encoder copies can still be pending when the preview reads the frame
         if (encoded && s->openclVideoOutput)
             s->openclVideoOutput->waitForPreview(frame);
         if (frame->format == AV_PIX_FMT_QSV) {
@@ -464,7 +464,7 @@ void previewVideoFrame(VideoSession* s, const AVFrame* frame, const bool encoded
     try {
         renderPreview(s, frame, encoded, preview);
     } catch (const std::exception& error) {
-        // A preview failure must not discard an otherwise valid output
+        // a preview failure must not discard an otherwise valid output
         preview.disabled = true;
         videoLog(s, std::string("Preview disabled: ") + error.what() + "\n");
     }

@@ -1,10 +1,10 @@
 #include "common_utils.hpp"
 #include "CorrelationFormat.hpp"
-#include "Utf8Path.hpp"
-#include "WatermarkCore.hpp"
-#include "VideoBatch.hpp"
 #include "ImageBatch.hpp"
-#include <functional>
+#include "OutputFile.hpp"
+#include "Utf8Path.hpp"
+#include "VideoBatch.hpp"
+#include "WatermarkCore.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -57,7 +58,7 @@ double executionTime(F&& func, int loops = 1, const bool warmup = true) {
     auto end = std::chrono::high_resolution_clock::now();
     return std::chrono::duration<double>(end - start).count();
 }
-// Grouped option names keep image/video mode and path unambiguous
+// grouped option names keep image/video mode and path unambiguous
 struct OptionDefinition {
     std::string_view section;
     std::string_view name;
@@ -338,7 +339,7 @@ class BatchConsoleCancel {
     }
     ~BatchConsoleCancel() {
         {
-            // Finish any console callback before its captured controller can be destroyed
+            // finish any console callback before its captured controller can be destroyed
             const std::lock_guard lock(batchConsoleMutex);
             batchConsoleCancel = {};
         }
@@ -576,7 +577,8 @@ static int runCliBenchmark(const Settings& settings, const float psnr, const boo
     checkError(watermarkPassword.empty(), "No valid watermark password specified!");
 
     const fs::path outputDir = "thesis_data";
-    const fs::path outputPath = settings.Get("image", "benchmark_output_path", (outputDir / (backend + ".csv")).string());
+    const string outputSetting = settings.Get("image", "benchmark_output_path", pathUtf8(outputDir / (backend + ".csv")));
+    const fs::path outputPath = pathFromUtf8(outputSetting);
     if (outputPath.has_parent_path())
         fs::create_directories(outputPath.parent_path());
     const bool outputExists = fs::exists(outputPath);
@@ -586,9 +588,11 @@ static int runCliBenchmark(const Settings& settings, const float psnr, const boo
         if (outputExists && fs::equivalent(outputPath, image.path))
             throw std::invalid_argument("Benchmark CSV and input image must be different files");
     }
-    std::ofstream output(outputPath, std::ios::trunc);
+    OutputFile staged;
+    staged.prepare(outputSetting);
+    std::ofstream output(pathFromUtf8(staged.path()), std::ios::trunc);
     if (!output)
-        throw std::runtime_error("Could not write benchmark CSV: " + outputPath.string());
+        throw std::runtime_error("Could not write benchmark CSV: " + outputSetting);
     output << "backend,device,p,resolution,operation,fps,seconds,loops,image\n" << std::setprecision(17);
 
     const int warmupLoops = std::max(loops / 10, 3);
@@ -633,7 +637,11 @@ static int runCliBenchmark(const Settings& settings, const float psnr, const boo
                 "p={}, {:>5}: embed {:>10.2f} FPS, detect {:>10.2f} FPS, correlation {}\n", p, image.resolution, 1.0 / embedSeconds, 1.0 / detectSeconds, formatCorrelationPercent(correlation));
         }
     }
-    cout << success("Benchmark CSV written to " + outputPath.string() + "\n");
+    output.close();
+    if (!output)
+        throw std::runtime_error("Could not write benchmark CSV: " + outputSetting);
+    staged.commit();
+    cout << success("Benchmark CSV written to " + outputSetting + "\n");
     return EXIT_SUCCESS;
 }
 
@@ -683,7 +691,7 @@ int main(const int argc, char* argv[]) {
             if (!videoFile.empty() && key.starts_with("image."))
                 throw std::invalid_argument("Image option '--" + key + "' cannot be used with '--video.path'");
         }
-        // Batch workers choose their own devices, avoid an unused main-thread GPU context
+        // batch workers choose their own devices, avoid an unused main-thread GPU context
         if (!videoBatch && !imageBatch)
             initializeEnvironment(options.GetInteger("compute", "gpu_device_id", 0));
         const float psnr = options.GetFloat("global", "psnr", 40.0f);

@@ -40,7 +40,7 @@ class MultiDeviceComboBox;
  *  \author Dimitris Karatzas
  */
 
-// Main window widget for watermarking and benchmark tasks
+// main window widget for watermarking and benchmark tasks
 class WatermarkingUI : public QMainWindow {
     Q_OBJECT
 
@@ -48,14 +48,14 @@ class WatermarkingUI : public QMainWindow {
     explicit WatermarkingUI(QWidget* parent = nullptr);
 
   protected:
-    // Window lifecycle, sizing, and drag drop event handlers
+    // window lifecycle, sizing, and drag drop event handlers
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
 
   private:
     static constexpr auto videoFilter = "Videos (*.mkv *.mp4 *.mov *.avi *.webm *.m4v *.ts *.mts *.m2ts *.mpg *.mpeg *.wmv *.vob *.mxf *.flv *.ogv *.nut *.y4m *.h264 *.hevc *.av1);;All files (*)";
-    // Input controls for watermarking parameters
+    // input controls for watermarking parameters
     struct SettingsControls {
         QLineEdit* password = nullptr;
         QComboBox* p = nullptr;
@@ -63,7 +63,7 @@ class WatermarkingUI : public QMainWindow {
         QWidget* psnrColumn = nullptr;
     };
     QWidget* createSettingsRow(SettingsControls& controls, QWidget* parent);
-    // Helper methods for settings management and UI workflow actions
+    // helper methods for settings management and UI workflow actions
     ImageOptions imageOptions(bool batch) const;
     void setBusy(bool busy);
     void invalidateSingleResult();
@@ -100,7 +100,7 @@ class WatermarkingUI : public QMainWindow {
     void startVideoBatch();
     void pollVideoBatch();
 
-    // Tab widget and shared compute device picker
+    // tab widget and shared compute device picker
     QTabWidget* tabs = nullptr;
     SettingsControls singleSettings;
     SettingsControls batchSettings;
@@ -108,10 +108,12 @@ class WatermarkingUI : public QMainWindow {
     QWidget* devicePickerArea = nullptr;
     std::vector<std::string> availableDevices;
 
-    // Single image tab controls
+    // single image tab controls
     QWidget* singlePage = nullptr;
     QLineEdit* singleInput = nullptr;
     QLineEdit* singleOutput = nullptr;
+    // the save dialog handles overwrite prompts for this path
+    QString confirmedOutput;
     QComboBox* singleMode = nullptr;
     QPushButton* previewButton = nullptr;
     QPushButton* saveButton = nullptr;
@@ -124,7 +126,7 @@ class WatermarkingUI : public QMainWindow {
     SingleImageWorker* singleWorker = nullptr;
     SingleSaveWorker* saveWorker = nullptr;
 
-    // Batch processing tab controls
+    // batch processing tab controls
     QWidget* batchPage = nullptr;
     QLineEdit* batchOutput = nullptr;
     QWidget* batchOutputRow = nullptr;
@@ -147,7 +149,7 @@ class WatermarkingUI : public QMainWindow {
     std::vector<std::filesystem::path> batchFiles;
     int batchCompleted = 0;
 
-    // Benchmark tab controls
+    // benchmark tab controls
     QPushButton* benchmarkStartButton = nullptr;
     QLabel* benchmarkStatus = nullptr;
     QProgressBar* benchmarkProgress = nullptr;

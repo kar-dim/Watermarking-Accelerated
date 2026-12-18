@@ -67,7 +67,7 @@ void displayPreview(QLabel* label, const QImage& image) {
     label->setPixmap(pixmap);
 }
 
-// Extract and validate first acceptable file or folder path from drop mime data
+// extract and validate first acceptable file or folder path from drop mime data
 QString supportedDropPath(const QMimeData* data, const bool folder) {
     if (data == nullptr || !data->hasUrls())
         return {};
@@ -83,7 +83,7 @@ QString supportedDropPath(const QMimeData* data, const bool folder) {
 }
 } // namespace
 
-// Construct settings inputs for password, window size p, and PSNR strength
+// construct settings inputs for password, window size p, and PSNR strength
 QWidget* WatermarkingUI::createSettingsRow(SettingsControls& controls, QWidget* parent) {
     auto* row = new QWidget(parent);
     row->setProperty("workflowContainer", true);
@@ -119,7 +119,7 @@ QWidget* WatermarkingUI::createSettingsRow(SettingsControls& controls, QWidget* 
     return row;
 }
 
-// Construct main application window, configure layouts, and register UI tabs
+// construct main application window, configure layouts, and register UI tabs
 WatermarkingUI::WatermarkingUI(QWidget* parent) : QMainWindow(parent) {
     setWindowTitle("Watermarking");
     setAcceptDrops(true);
@@ -161,7 +161,7 @@ WatermarkingUI::WatermarkingUI(QWidget* parent) : QMainWindow(parent) {
     devicePickerArea->setProperty("workflowContainer", true);
     devicePickerArea->setObjectName("devicePickerArea");
     auto pickerPolicy = devicePickerArea->sizePolicy();
-    // Keep tabs aligned while batch tabs use their own device pickers
+    // keep tabs aligned while batch tabs use their own device pickers
     pickerPolicy.setRetainSizeWhenHidden(true);
     devicePickerArea->setSizePolicy(pickerPolicy);
     auto* pickerLayout = new QHBoxLayout(devicePickerArea);
@@ -170,7 +170,7 @@ WatermarkingUI::WatermarkingUI(QWidget* parent) : QMainWindow(parent) {
     try {
         availableDevices = getAvailableDevices();
     } catch (const std::exception&) { availableDevices.clear(); }
-    // A picker is useful only when the GPU backend exposes multiple devices
+    // a picker is useful only when the GPU backend exposes multiple devices
     if (backend != "eigen" && availableDevices.size() > 1) {
         pickerLayout->addWidget(new QLabel("Device", devicePickerArea));
         deviceComboBox = new QComboBox(devicePickerArea);
@@ -214,8 +214,10 @@ WatermarkingUI::WatermarkingUI(QWidget* parent) : QMainWindow(parent) {
         if (busy)
             return;
         const QString path = QFileDialog::getSaveFileName(this, "Choose output image", singleOutput->text(), imageFilter);
-        if (!path.isEmpty())
+        if (!path.isEmpty()) {
             singleOutput->setText(path);
+            confirmedOutput = path;
+        }
     });
     singleFiles->addRow("Output image", singleOutputRow);
     singleOutput->setObjectName("singleOutput");
@@ -580,7 +582,7 @@ void WatermarkingUI::setBusy(const bool running) {
 void WatermarkingUI::invalidateSingleResult() {
     if (busy)
         return;
-    // Drop the old session while leaving its comparison image visible
+    // drop the old session while leaving its comparison image visible
     if (singleWorker != nullptr) {
         delete singleWorker;
         singleWorker = nullptr;
@@ -653,12 +655,16 @@ void WatermarkingUI::saveSingleImage() {
         if (output.isEmpty())
             return;
         singleOutput->setText(output);
+        confirmedOutput = output;
     }
     std::error_code pathError;
     if (fs::equivalent(singleInput->text().trimmed().toStdWString(), output.toStdWString(), pathError)) {
         QMessageBox::warning(this, "Invalid output", "Input and output must be different files.");
         return;
     }
+    if (output != confirmedOutput && QFileInfo::exists(output) &&
+        QMessageBox::question(this, "Replace file", QString("%1 already exists. Replace it?").arg(QDir::toNativeSeparators(output))) != QMessageBox::Yes)
+        return;
     saveWorker = new SingleSaveWorker(singleWorker, output, this);
     setStatus(singleStatus, "Saving watermarked image...", "running");
     setBusy(true);
@@ -1015,7 +1021,7 @@ bool WatermarkingUI::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void WatermarkingUI::closeEvent(QCloseEvent* event) {
-    // Completion signals can remain queued after wait returns, ignore them during close
+    // completion signals can remain queued after wait returns, ignore them during close
     closing = true;
     batchTimer->stop();
     videoTimer->stop();

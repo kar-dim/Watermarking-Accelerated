@@ -28,7 +28,7 @@ inline const std::string kernels = R"CLC(
 #endif
 #endif
 
-// Work-group reduction macros for sum and maximum
+// work-group reduction macros for sum and maximum
 #if defined(WM_WORK_GROUP_REDUCTIONS)
 #define REDUCTION_SCRATCH_STRIDE 1
 #define REDUCE_SUM(TID, START_OFFSET, ARR, VALUE)                    \
@@ -159,23 +159,23 @@ WM_INLINE float roundToHalf(const float value) {
     return vload_half(0, (__private const half*)&bits);
 }
 
-// Prediction error tile where each work-item processes 4 rows by 2 columns
-// Reuses loaded window columns across outputs while keeping coefficients in registers
+// prediction error tile where each work-item processes 4 rows by 2 columns
+// reuses loaded window columns across outputs while keeping coefficients in registers
 #define ET_ROWS             4
 #define ET_COLS             2
 #define ET_TILE_FAST        (32 * ET_ROWS)
 #define ET_TILE_SLOW        ((WG_SIZE / 32) * ET_COLS)
-// Per-item column window padded to float4 alignment
+// per-item column window padded to float4 alignment
 #define ET_WINDOW_FAST      (((ET_ROWS + (2 * PAD) + 3) / 4) * 4)
-// Local memory tile covering padded windows across all work-items
+// local memory tile covering padded windows across all work-items
 #define ET_SH_FAST          (ET_TILE_FAST - ET_ROWS + ET_WINDOW_FAST)
 #define ET_SH_SLOW          (ET_TILE_SLOW + (2 * PAD))
 #define ET_SH_SIZE          (ET_SH_SLOW * ET_SH_FAST)
 #define ET_FILL_ITERATIONS  ((ET_SH_SIZE + WG_SIZE - 1) / WG_SIZE)
 #define ET_OUTPUTS          (ET_ROWS * ET_COLS)
 
-// Fills local memory tile with image region using clamped edges
-// Loads all values into registers before writing to local memory
+// fills local memory tile with image region using clamped edges
+// loads all values into registers before writing to local memory
 WM_INLINE void fillErrorTile(const __global float* restrict input, __local float* restrict region, const int tileSlow0, const int tileFast0, const int width, const int height)
 {
     const int lid = get_local_id(0);
@@ -197,7 +197,7 @@ WM_INLINE void fillErrorTile(const __global float* restrict input, __local float
     }
 }
 
-// Loads prediction coefficients into registers using float4 loads
+// loads prediction coefficients into registers using float4 loads
 WM_INLINE void loadCoefficients(const __global float* restrict coeffs, float* restrict coef) {
     #pragma unroll
     for (int v = 0; v < NEIGHB_SIZE / 4; v++) {
@@ -209,7 +209,7 @@ WM_INLINE void loadCoefficients(const __global float* restrict coeffs, float* re
     }
 }
 
-// Computes prediction errors for all outputs assigned to this work-item, stride: the rows of a region column
+// computes prediction errors for all outputs assigned to this work-item, stride: the rows of a region column
 WM_INLINE void predictionErrorTile(__local const float* restrict region, const int stride, const float* restrict coef, const int slow0, const int fast0, float* restrict error) {
     float dot[ET_OUTPUTS];
     float pixel[ET_OUTPUTS];
@@ -253,7 +253,7 @@ WM_INLINE void predictionErrorTile(__local const float* restrict region, const i
         error[o] = pixel[o] - dot[o];
 }
 
-// Loads 4 consecutive rows with one vector load when all are inside the column (vload_half4 needs only element alignment), scalar reads otherwise
+// loads 4 consecutive rows with one vector load when all are inside the column (vload_half4 needs only element alignment), scalar reads otherwise
 WM_INLINE float4 loadRows4Half(const __global half* restrict input, const int x, const int y0, const int height) {
     const int idx = (x * height) + y0;
     if (y0 + 3 < height)
@@ -274,7 +274,7 @@ WM_INLINE void storeRows4Half(__global half* restrict output, const int x, const
     if (y0 + 3 < height) bits[idx + 3] = toHalfBits(value.w);
 }
 
-// Base coordinates for work-group and work-item outputs
+// base coordinates for work-group and work-item outputs
 #define ET_TILE_SLOW0 ((int)get_group_id(1) * ET_TILE_SLOW)
 #define ET_TILE_FAST0 ((int)get_group_id(0) * ET_TILE_FAST)
 #define ET_SLOW0 (((int)get_local_id(0) / 32) * ET_COLS)
@@ -283,7 +283,7 @@ WM_INLINE void storeRows4Half(__global half* restrict output, const int x, const
 )CLC"
                                    R"CLC(
 
-// Computes prediction error, creates u = (|e| / 255) * w, and tracks energy sums
+// computes prediction error, creates u = (|e| / 255) * w, and tracks energy sums
 __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void me_error_sequence_u_sumsq_fused(__global const float* restrict input, __global const half* restrict w,
     __global half* restrict u, __global const float* restrict coeffs, volatile __global ulong* restrict globalSumSqMax, const int width, const int height,
     __global const int* restrict stopFlag, __local float* restrict reductionScratch)
@@ -299,9 +299,9 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void me_error_sequ
     #pragma unroll
     for (int o = 0; o < ET_OUTPUTS; o++)
         error[o] = 0.0f;
-    if (!(*stopFlag)) // Skip computation if system solve failed
+    if (!(*stopFlag)) // skip computation if system solve failed
         predictionErrorTile(region, ET_SH_FAST, coef, ET_SLOW0, ET_FAST0, error);
-    // Outputs outside image bounds contribute zero
+    // outputs outside image bounds contribute zero
     const int x0 = ET_TILE_SLOW0 + ET_SLOW0;
     const int y0 = ET_TILE_FAST0 + ET_FAST0;
     float threadSumSq = 0.0f;
@@ -324,12 +324,13 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void me_error_sequ
     }
     const int lid = get_local_id(0);
     REDUCE_SUM(lid, WG_SIZE / 2, reductionScratch, threadSumSq);
-    const float groupSumSq = reductionScratch[0]; // Valid on first work-item only
+    // only work-item 0 can safely read the sum before the barrier
+    const float groupSumSq = lid == 0 ? reductionScratch[0] : 0.0f;
     barrier(CLK_LOCAL_MEM_FENCE);
     REDUCE_MAX(lid, WG_SIZE / 2, reductionScratch, threadMax);
     if (lid == 0) {
         atom_add(globalSumSqMax, toScaledUlong(groupSumSq));
-        // Update global maximum with 32-bit atomic max on float bit patterns
+        // update global maximum with 32-bit atomic max on float bit patterns
         atomic_max((volatile __global uint*)(globalSumSqMax + 1), as_uint(reductionScratch[0]));
     }
 }
@@ -337,7 +338,7 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void me_error_sequ
 )CLC"
                                    R"CLC(
 
-// Detection tile: DT_OWN patches per work-item side by side and a halo of whole patches around them, wider tiles lower the share of the halo
+// detection tile: DT_OWN patches per work-item side by side and a halo of whole patches around them, wider tiles lower the share of the halo
 #define DT_TILE_SLOW            (DT_OWN * ET_TILE_SLOW)
 #define DT_OWN_PATCHES          (DT_OWN * WG_SIZE)
 #define DT_HALO_SLOW            (((PAD + ET_COLS - 1) / ET_COLS) * ET_COLS)
@@ -348,7 +349,7 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void me_error_sequ
 #define DT_SIDE_PATCHES_SLOW    (DT_HALO_SLOW / ET_COLS)
 #define DT_SIDE_PATCHES         (2 * DT_SIDE_PATCHES_SLOW * DT_PATCHES_FAST)
 #define DT_PATCHES              (DT_OWN_PATCHES + DT_SIDE_PATCHES + (2 * (DT_HALO_FAST / ET_ROWS) * DT_TILE_PATCHES_SLOW))
-// Image tile around the grown tile, windows of the patches start at multiples of 4 rows
+// image tile around the grown tile, windows of the patches start at multiples of 4 rows
 #define DT_IMAGE_FAST           ((DT_PATCHES_FAST * ET_ROWS) - ET_ROWS + ET_WINDOW_FAST)
 #define DT_IMAGE_SLOW           (DT_TILE_SLOW + (2 * DT_HALO_SLOW) + (2 * PAD))
 #define DT_IMAGE_SIZE           (DT_IMAGE_SLOW * DT_IMAGE_FAST)
@@ -357,11 +358,11 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void me_error_sequ
 #define DT_MASKED_FAST          ET_SH_FAST
 #define DT_MASKED_SLOW          (DT_TILE_SLOW + (2 * DT_HALO_SLOW))
 #define DT_MASKED_SIZE          (DT_MASKED_SLOW * DT_MASKED_FAST)
-// One local buffer holds the image tile, then |e| * w, then the reduction scratch: a smaller footprint keeps more work-groups resident
+// one local buffer holds the image tile, then |e| * w, then the reduction scratch: a smaller footprint keeps more work-groups resident
 #define DT_TILE_SIZE            (DT_IMAGE_SIZE > DT_MASKED_SIZE ? DT_IMAGE_SIZE : DT_MASKED_SIZE)
 #define DT_ROUNDS               ((DT_PATCHES + WG_SIZE - 1) / WG_SIZE)
 
-// Fills the local memory image tile with clamped edges, slow0 and fast0: the image position of its first element
+// fills the local memory image tile with clamped edges, slow0 and fast0: the image position of its first element
 WM_INLINE void fillDetectTile(const __global float* restrict input, __local float* restrict image, const int slow0, const int fast0, const int width, const int height)
 {
     const int lid = get_local_id(0);
@@ -380,7 +381,7 @@ WM_INLINE void fillDetectTile(const __global float* restrict input, __local floa
     }
 }
 
-// Patch on the grown tile: the work-items' own tile patches first, then the patches around the tile
+// patch on the grown tile: the work-items' own tile patches first, then the patches around the tile
 WM_INLINE int2 detectPatchPosition(const int patch) {
     if (patch < DT_OWN_PATCHES)
         return (int2)(DT_SIDE_PATCHES_SLOW + (patch / DT_TILE_PATCHES_FAST), (DT_HALO_FAST / ET_ROWS) + (patch % DT_TILE_PATCHES_FAST));
@@ -406,7 +407,7 @@ WM_INLINE void maskPatch(__global const half* restrict w, const float* restrict 
     }
 }
 
-// Detection in one kernel: the prediction error e of the image is computed on the tile and a halo around it, then the prediction error of
+// detection in one kernel: the prediction error e of the image is computed on the tile and a halo around it, then the prediction error of
 // |e| * w (not divided by max|e|: the correlation does not depend on the scale) and the correlation sums. e never leaves the work-group
 __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void detect_correlation_fused(__global const float* restrict input, __global const half* restrict w,
     __global const float* restrict coeffs, __global float* restrict partialDots, __global float* restrict partialNormU, __global float* restrict partialNormZ,
@@ -418,14 +419,14 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void detect_correl
     const int lid = get_local_id(0);
     const int tileSlow0 = (int)get_group_id(1) * DT_TILE_SLOW;
     const int tileFast0 = ET_TILE_FAST0;
-    // First grown tile column and first masked row in the image
+    // first grown tile column and first masked row in the image
     const int slow0 = tileSlow0 - DT_HALO_SLOW;
     const int maskedFast0 = tileFast0 - PAD;
     fillDetectTile(input, tile, slow0 - PAD, tileFast0 - DT_HALO_FAST - PAD, width, height);
     loadCoefficients(coeffs, coef);
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // A failed solve skips the work, the barriers stay outside of the branches
+    // a failed solve skips the work, the barriers stay outside of the branches
     const int stopped = *stopFlag;
     // e of the own tile patches and |e| * w of the halo patches wait in registers until no work-item reads the image tile
     float eu[DT_OWN][ET_OUTPUTS];
@@ -469,7 +470,7 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void detect_correl
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    // Outside the image |e| * w repeats the nearest image pixel (the clamped reads of a full-size mask), outputs read at most PAD
+    // outside the image |e| * w repeats the nearest image pixel (the clamped reads of a full-size mask), outputs read at most PAD
     // pixels out: the rows above and below the image part of the tile first, then the columns left and right of it
     const int insideSlow0 = max(-slow0, 0), insideSlow1 = min(width - slow0, DT_MASKED_SLOW);
     const int insideFast0 = max(-maskedFast0, 0), insideFast1 = min(height - maskedFast0, DT_MASKED_FAST);
@@ -494,7 +495,7 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void detect_correl
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    // Out-of-bounds pixels or failed solves contribute zero
+    // out-of-bounds pixels or failed solves contribute zero
     float threadDot = 0.0f;
     float threadNormU = 0.0f;
     float threadNormZ = 0.0f;
@@ -564,7 +565,7 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void finalize_corr
 )CLC"
                                    R"CLC(
 
-// Computes embedding strength and checks whether the image is flat: sumSq[0] = sum(u^2) (fixed point), sumSq[1] = max|e| (float bits)
+// computes embedding strength and checks whether the image is flat: sumSq[0] = sum(u^2) (fixed point), sumSq[1] = max|e| (float bits)
 WM_INLINE float embedStrength(__global const ulong* restrict sumSq, const float strengthNumerator) {
     const float uSumSquared = toUnscaledFloat(sumSq[0]);
     const float normFactor = 1.0f / ((as_float((uint)sumSq[1]) + 1.0e-6f) * ME_MASK_PRESCALE);
@@ -572,15 +573,24 @@ WM_INLINE float embedStrength(__global const ulong* restrict sumSq, const float 
     return (normalizedSumSquared > 1e-3f) ? (strengthNumerator * rsqrt(uSumSquared)) : 0.0f;
 }
 
-// Rounds and clamps float values to 8-bit pixels
+// slot 2 marks a skipped image and slot 3 counts skipped frames
+WM_INLINE void recordStrength(__global ulong* restrict sumSq, const float strength) {
+    if (get_global_id(0) == 0 && get_global_id(1) == 0) {
+        sumSq[2] = strength == 0.0f;
+        sumSq[3] += strength == 0.0f;
+    }
+}
+
+// rounds and clamps float values to 8-bit pixels
 WM_INLINE uchar toPixel(const float value) { return convert_uchar(clamp(value + 0.5f, 0.0f, 255.0f)); }
 WM_INLINE uchar4 toPixels4(const float4 values) { return convert_uchar4(clamp(values + 0.5f, 0.0f, 255.0f)); }
 
-// Adds watermark to RGB channels: output = input + strength * u
-__kernel void apply_watermark_rgb(__global const uchar* restrict input, __global const half* restrict u, __global const ulong* restrict sumSq, __global uchar* restrict output,
+// adds watermark to RGB channels: output = input + strength * u
+__kernel void apply_watermark_rgb(__global const uchar* restrict input, __global const half* restrict u, __global ulong* restrict sumSq, __global uchar* restrict output,
     const float strengthNumerator, const int planeElements)
 {
     const float strength = embedStrength(sumSq, strengthNumerator);
+    recordStrength(sumSq, strength);
     const int stride = get_global_size(0);
     // vload4 / vstore4 need only element alignment: the planes do not have to start at a multiple of 4 pixels
     const int planeVectors = planeElements / 4;
@@ -596,11 +606,12 @@ __kernel void apply_watermark_rgb(__global const uchar* restrict input, __global
     }
 }
 
-// Adds watermark to grayscale image: output = luma + strength * u
-__kernel void apply_watermark_gray(__global const float* restrict input, __global const half* restrict u, __global const ulong* restrict sumSq, __global uchar* restrict output,
+// adds watermark to grayscale image: output = luma + strength * u
+__kernel void apply_watermark_gray(__global const float* restrict input, __global const half* restrict u, __global ulong* restrict sumSq, __global uchar* restrict output,
     const float strengthNumerator, const int planeElements)
 {
     const float strength = embedStrength(sumSq, strengthNumerator);
+    recordStrength(sumSq, strength);
     const int stride = get_global_size(0);
     const int planeVectors = planeElements / 4;
     for (int v = get_global_id(0); v < planeVectors; v += stride)
@@ -609,14 +620,15 @@ __kernel void apply_watermark_gray(__global const float* restrict input, __globa
         output[i] = toPixel(input[i] + vload_half(i, u) * strength);
 }
 
-// Grayscale embedding transposing column-major input to row-major output via local memory
+// grayscale embedding transposing column-major input to row-major output via local memory
 #define TR_TILE 32
 #define TR_ROWS (WG_SIZE / TR_TILE)
 __kernel __attribute__((reqd_work_group_size(TR_TILE, TR_ROWS, 1))) void apply_watermark_row_major(__global const float* restrict input, __global const half* restrict u,
-    __global const ulong* restrict sumSq, __global uchar* restrict output, const float strengthNumerator, const int width, const int height)
+    __global ulong* restrict sumSq, __global uchar* restrict output, const float strengthNumerator, const int width, const int height)
 {
     __local uchar tile[TR_TILE][TR_TILE + 4];
     const float strength = embedStrength(sumSq, strengthNumerator);
+    recordStrength(sumSq, strength);
     const int row = get_group_id(0) * TR_TILE + get_local_id(0);
     for (int i = get_local_id(1); i < TR_TILE; i += TR_ROWS) {
         const int col = get_group_id(1) * TR_TILE + i;
@@ -637,55 +649,75 @@ __kernel __attribute__((reqd_work_group_size(TR_TILE, TR_ROWS, 1))) void apply_w
 )CLC"
                                    R"CLC(
 
-// Autocorrelation shift layout for fast prediction system assembly
-// Sums unique spatial shifts over the inner area, then adds border lines and corners
+// autocorrelation shift layout for fast prediction system assembly
+// sums unique spatial shifts over the inner area, then adds border lines and corners
 #define MAX_SHIFT             (WINDOW_SIZE - 1)
 #define SHIFT_SPAN            ((2 * MAX_SHIFT) + 1)
-// Keep only unique shift directions (dc > 0 or dc == 0 with dr >= 0)
+// keep only unique shift directions (dc > 0 or dc == 0 with dr >= 0)
 #define NUM_SHIFTS            (((SHIFT_SPAN * SHIFT_SPAN) + 1) / 2)
-// Border rows and columns outside the inner image area
+// the slot after the shifts holds the sum of the centered pixels
+#define FIRST_ORDER_SLOT      NUM_SHIFTS
+#define NUM_SLOTS             (NUM_SHIFTS + 1)
+// border rows and columns outside the inner image area
 #define BORDER_SIZE           (4 * PAD)
-// Layout of fixed point sums for inner area, border rows, and border columns
-#define BORDER_ROWS_OFFSET     NUM_SHIFTS
-#define BORDER_COLS_OFFSET     (NUM_SHIFTS + (NUM_SHIFTS * BORDER_SIZE))
-#define SHIFT_SUMS_SIZE    (NUM_SHIFTS * (1 + (2 * BORDER_SIZE)))
-// Scale products by 1 / 255^2 so fixed point sums do not overflow
-#define PRODUCT_SCALE       (1.0f / (255.0f * 255.0f))
+// layout of fixed point sums for inner area, border rows, and border columns
+#define BORDER_ROWS_OFFSET     NUM_SLOTS
+#define BORDER_COLS_OFFSET     (NUM_SLOTS + (NUM_SLOTS * BORDER_SIZE))
+#define SHIFT_SUMS_SIZE    (NUM_SLOTS * (1 + (2 * BORDER_SIZE)))
+// only the sums need clearing because each image overwrites the center
+#define CENTER_SLOT        SHIFT_SUMS_SIZE
+// scaling by a power of two avoids extra rounding
+#define FIXED_SCALE       16384.0f
 #define SHIFT_INDEX(dr, dc)   ((dc) == 0 ? (dr) : (MAX_SHIFT + 1) + (((dc) - 1) * SHIFT_SPAN) + ((dr) + MAX_SHIFT))
-// First shift index for column offset dc
+// first shift index for column offset dc
 #define FIRST_SHIFT(dc)       ((dc) == 0 ? 0 : SHIFT_INDEX(-MAX_SHIFT, dc))
-#define SHIFT_END(dc)         ((dc) > MAX_SHIFT ? NUM_SHIFTS : FIRST_SHIFT(dc))
-// Number of column shift groups to keep register usage in check
+#define SHIFT_END(dc)         ((dc) > MAX_SHIFT ? NUM_SLOTS : FIRST_SHIFT(dc))
+// number of column shift groups to keep register usage in check
 #define SHIFT_GROUPS     (WINDOW_SIZE >= 9 ? 3 : (WINDOW_SIZE >= 7 ? 2 : 1))
-// Number of neighboring inner columns processed per task
+// number of neighboring inner columns processed per task
 #define INTERIOR_COLS       (WINDOW_SIZE >= 7 ? 2 : 1)
-// Number of rows processed per task
+// number of rows processed per task
 #define INTERIOR_RUN        8
 #define HALO                8
 #define GROUP_FIRST_DC(g)   (((g) * (MAX_SHIFT + 1)) / SHIFT_GROUPS)
 #define GROUP_SHIFTS(g)       (SHIFT_END(GROUP_FIRST_DC((g) + 1)) - FIRST_SHIFT(GROUP_FIRST_DC(g)))
-// Maximum number of shifts assigned to any single group
+// maximum number of shifts assigned to any single group
 #define MAX_OF(a, b)      ((a) > (b) ? (a) : (b))
 #define GROUP_SHIFTS_OR0(g)   ((g) < SHIFT_GROUPS ? GROUP_SHIFTS(g) : 0)
 #define MAX_GROUP_SHIFTS      MAX_OF(MAX_OF(MAX_OF(GROUP_SHIFTS_OR0(0), GROUP_SHIFTS_OR0(1)), MAX_OF(GROUP_SHIFTS_OR0(2), GROUP_SHIFTS_OR0(3))), \
                                 MAX_OF(MAX_OF(GROUP_SHIFTS_OR0(4), GROUP_SHIFTS_OR0(5)), MAX_OF(GROUP_SHIFTS_OR0(6), MAX_OF(GROUP_SHIFTS_OR0(7), GROUP_SHIFTS_OR0(8)))))
-// Copy border rows to row-major format for p >= 7 to speed up memory access
+// copy border rows to row-major format for p >= 7 to speed up memory access
 #define COPY_BORDER_ROWS      (WINDOW_SIZE >= 7)
 #define BORDER_COPY_ROWS          (6 * PAD)
-// Number of shifts reduced per pass
+// number of shifts reduced per pass
 #define RED_CHUNK           16
 #define RED_SLICES          (WG_SIZE / RED_CHUNK)
 
-// Maps a border index to the unclamped row or column coordinate
+// maps a border index to the unclamped row or column coordinate
 WM_INLINE int borderToCoord(const int border, const int size) { return border < 2 * PAD ? border - PAD : size - (3 * PAD) + border; }
 WM_INLINE int borderCopyRow(const int row, const int height) { return row < BORDER_COPY_ROWS / 2 ? row : row - height + BORDER_COPY_ROWS; }
 
-// Reads an image pixel with edge clamping
+// reads an image pixel with edge clamping
 WM_INLINE float clampedPixel(const __global float* restrict input, const int r, const int c, const int width, const int height) {
     return input[((size_t)clamp(c, 0, width - 1) * height) + clamp(r, 0, height - 1)];
 }
 
-// Reduces work-item sums through subgroups or local memory, then atomically adds fixed-point totals
+// cuda port of the center pixel computation
+WM_INLINE float centerValue(const __global float* restrict input, const int width, const int height) {
+    int sum = 0;
+    #pragma unroll
+    for (int i = 1; i < 8; i += 2) {
+        #pragma unroll
+        for (int j = 1; j < 8; j += 2)
+            sum += (int)(input[((size_t)((j * width) / 8) * height) + ((i * height) / 8)] + 0.5f);
+    }
+    return (float)((sum + 8) / 16);
+}
+
+// unsigned atomic adds work for negative sums in two's complement
+WM_INLINE ulong toFixed(const float value) { return as_ulong(convert_long_rte(value * FIXED_SCALE)); }
+
+// reduces work-item sums through subgroups or local memory, then atomically adds fixed-point totals
 WM_INLINE void reduceShiftSums(const float* restrict sums, const int num, __global ulong* restrict output, const int stride, __local float* restrict scratch) {
     const int lid = get_local_id(0);
 #if defined(WM_USE_SUBGROUPS)
@@ -702,7 +734,7 @@ WM_INLINE void reduceShiftSums(const float* restrict sums, const int num, __glob
         float total = 0.0f;
         for (uint s = 0; s < subgroupCount; s++)
             total += scratch[(i * subgroupCount) + s];
-        atom_add(output + (i * stride), toScaledUlong(total));
+        atom_add(output + (i * stride), toFixed(total));
     }
 #else
     __local float* partial = scratch + (RED_CHUNK * WG_SIZE);
@@ -725,43 +757,57 @@ WM_INLINE void reduceShiftSums(const float* restrict sums, const int num, __glob
                 float total = 0.0f;
                 for (int s = 0; s < RED_SLICES; s++)
                     total += partial[(lid * RED_SLICES) + s];
-                atom_add(output + ((base + lid) * stride), toScaledUlong(total));
+                atom_add(output + ((base + lid) * stride), toFixed(total));
             }
         }
     }
 #endif
 }
 
-// Accumulates shift sums for INTERIOR_RUN rows across neighboring columns
+// accumulates shift sums for INTERIOR_RUN rows across neighboring columns
 WM_INLINE void sumColumnRun(const __global float* restrict input, const int c, const int r0, const int width, const int height, float* restrict sums, const int dc0, const int dc1,
-    const int cols, const int validCols)
+    const int cols, const int validCols, const float center)
 {
     // vload4 needs only element alignment: the vector loads work for any column height
     const bool interiorRun = r0 >= PAD && r0 + INTERIOR_RUN <= height - PAD;
-    // Scale task values while zeroing pixels outside inner image rows
+    // skip border rows here because they are counted separately
     float a[2 * INTERIOR_RUN];
     #pragma unroll
     for (int j = 0; j < 2; j++) {
         if (j >= cols)
             continue;
         const __global float* colA = input + ((size_t)clamp(c + j, 0, width - 1) * height);
-        const float scale = j < validCols ? PRODUCT_SCALE : 0.0f;
+        const float mask = j < validCols ? 1.0f : 0.0f;
         if (interiorRun) {
             #pragma unroll
             for (int v = 0; v < INTERIOR_RUN; v += 4) {
-                const float4 f = vload4(0, colA + r0 + v);
-                a[(j * INTERIOR_RUN) + v + 0] = f.x * scale;
-                a[(j * INTERIOR_RUN) + v + 1] = f.y * scale;
-                a[(j * INTERIOR_RUN) + v + 2] = f.z * scale;
-                a[(j * INTERIOR_RUN) + v + 3] = f.w * scale;
+                const float4 f = (vload4(0, colA + r0 + v) - center) * mask;
+                a[(j * INTERIOR_RUN) + v + 0] = f.x;
+                a[(j * INTERIOR_RUN) + v + 1] = f.y;
+                a[(j * INTERIOR_RUN) + v + 2] = f.z;
+                a[(j * INTERIOR_RUN) + v + 3] = f.w;
             }
         } else {
             #pragma unroll
             for (int t = 0; t < INTERIOR_RUN; t++) {
                 const int r = r0 + t;
-                a[(j * INTERIOR_RUN) + t] = (r >= PAD && r < height - PAD) ? colA[r] * scale : 0.0f;
+                a[(j * INTERIOR_RUN) + t] = (r >= PAD && r < height - PAD) ? (colA[r] - center) * mask : 0.0f;
             }
         }
+    }
+    // reuse -center * columnSum (cuda port)
+    float start[2];
+    #pragma unroll
+    for (int j = 0; j < 2; j++) {
+        if (j >= cols)
+            continue;
+        float columnSum = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < INTERIOR_RUN; t++)
+            columnSum += a[(j * INTERIOR_RUN) + t];
+        start[j] = -center * columnSum;
+        if (dc1 > MAX_SHIFT)
+            sums[FIRST_ORDER_SLOT - FIRST_SHIFT(dc0)] += columnSum;
     }
 
     const bool fastWindow = r0 - HALO >= 0 && r0 + INTERIOR_RUN + HALO <= height;
@@ -791,8 +837,8 @@ WM_INLINE void sumColumnRun(const __global float* restrict input, const int c, c
             #pragma unroll
             for (int dr = -MAX_SHIFT; dr <= MAX_SHIFT; dr++) {
                 if (dc == 0 && dr < 0)
-                    continue; // Skip opposite shift already covered
-                float sum = 0.0f;
+                    continue; // skip opposite shift already covered
+                float sum = start[j];
                 #pragma unroll
                 for (int t = 0; t < INTERIOR_RUN; t++)
                     sum = fma(a[(j * INTERIOR_RUN) + t], w[t + HALO + dr], sum);
@@ -805,7 +851,7 @@ WM_INLINE void sumColumnRun(const __global float* restrict input, const int c, c
 )CLC"
                                    R"CLC(
 
-// Returns pointer to image row in either row-major copy or column-major source
+// returns pointer to image row in either row-major copy or column-major source
 WM_INLINE const __global float* borderRowPointer(const __global float* restrict source, const int imageRow, const int width, const int height) {
     const int clamped = clamp(imageRow, 0, height - 1);
 #if COPY_BORDER_ROWS
@@ -815,16 +861,24 @@ WM_INLINE const __global float* borderRowPointer(const __global float* restrict 
 #endif
 }
 
-// Accumulates shift sums along a border row for columns in range
-WM_INLINE void sumRowRun(const __global float* restrict source, const int r, const int c0, const int width, const int height, float* restrict sums, const int dc0, const int dc1) {
+// accumulates shift sums along a border row for columns in range
+WM_INLINE void sumRowRun(const __global float* restrict source, const int r, const int c0, const int width, const int height, float* restrict sums, const int dc0, const int dc1,
+    const float center) {
     const size_t columnStride = COPY_BORDER_ROWS ? 1 : height;
     const __global float* rowA = borderRowPointer(source, r, width, height);
     float a[INTERIOR_RUN];
     #pragma unroll
     for (int t = 0; t < INTERIOR_RUN; t++) {
         const int c = c0 + t;
-        a[t] = (c >= PAD && c < width - PAD) ? rowA[c * columnStride] * PRODUCT_SCALE : 0.0f;
+        a[t] = (c >= PAD && c < width - PAD) ? rowA[c * columnStride] - center : 0.0f;
     }
+    float runSum = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < INTERIOR_RUN; t++)
+        runSum += a[t];
+    const float start = -center * runSum;
+    if (dc1 > MAX_SHIFT)
+        sums[FIRST_ORDER_SLOT - FIRST_SHIFT(dc0)] += runSum;
     #pragma unroll
     for (int dr = -MAX_SHIFT; dr <= MAX_SHIFT; dr++) {
         const __global float* rowB = borderRowPointer(source, r + dr, width, height);
@@ -835,8 +889,8 @@ WM_INLINE void sumRowRun(const __global float* restrict source, const int r, con
         #pragma unroll
         for (int dc = dc0; dc < dc1; dc++) {
             if (dc == 0 && dr < 0)
-                continue; // Skip opposite shift already covered
-            float sum = 0.0f;
+                continue; // skip opposite shift already covered
+            float sum = start;
             #pragma unroll
             for (int t = 0; t < INTERIOR_RUN; t++)
                 sum = fma(a[t], w[t + dc - dc0], sum);
@@ -845,7 +899,7 @@ WM_INLINE void sumRowRun(const __global float* restrict source, const int r, con
     }
 }
 
-// Copies top and bottom border rows into a contiguous row-major buffer: slots [0, 3 * PAD) hold the top image rows and slots
+// copies top and bottom border rows into a contiguous row-major buffer: slots [0, 3 * PAD) hold the top image rows and slots
 // [3 * PAD, 6 * PAD) the bottom ones (borderCopyRow maps an image row to its slot). For small images (height < 6 * PAD) the two parts
 // clamp source row inside image bounds
 __kernel void me_copy_border_rows(__global const float* restrict input, __global float* restrict borderCopy, const int width, const int height) {
@@ -858,13 +912,16 @@ __kernel void me_copy_border_rows(__global const float* restrict input, __global
     }
 }
 
-// Dispatches inner tasks or border lines for one column shift group
+// dispatches inner tasks or border lines for one column shift group
 WM_INLINE void shiftSumsGroup(__global const float* restrict input, __global const float* restrict borderRowsCopy, __global ulong* restrict shiftSums, const int width, const int height,
     const bool isBorder, const int groupBlock, const int interiorBlocks, const int borderBlocksPerLine, __local float* restrict scratch, const int dc0, const int dc1)
 {
     const int shift0 = FIRST_SHIFT(dc0);
     const int num = SHIFT_END(dc1) - shift0;
     const int lid = get_local_id(0);
+    const float center = centerValue(input, width, height);
+    if (get_group_id(0) == 0 && lid == 0)
+        shiftSums[CENTER_SLOT] = (ulong)center;
     float sums[MAX_GROUP_SHIFTS];
     #pragma unroll
     for (int i = 0; i < MAX_GROUP_SHIFTS; i++)
@@ -876,7 +933,7 @@ WM_INLINE void shiftSumsGroup(__global const float* restrict input, __global con
         const int stride = (interiorBlocks / SHIFT_GROUPS) * WG_SIZE;
         for (int task = (groupBlock * WG_SIZE) + lid; task < totalTasks; task += stride) {
             const int c = INTERIOR_COLS * (task / runsPerColumn);
-            sumColumnRun(input, PAD + c, (task % runsPerColumn) * INTERIOR_RUN, width, height, sums, dc0, dc1, INTERIOR_COLS, min(INTERIOR_COLS, interiorColumns - c));
+            sumColumnRun(input, PAD + c, (task % runsPerColumn) * INTERIOR_RUN, width, height, sums, dc0, dc1, INTERIOR_COLS, min(INTERIOR_COLS, interiorColumns - c), center);
         }
         reduceShiftSums(sums, num, shiftSums + shift0, 1, scratch);
     } else {
@@ -888,16 +945,16 @@ WM_INLINE void shiftSumsGroup(__global const float* restrict input, __global con
         const int runs = ((isBorderRow ? width : height) + INTERIOR_RUN - 1) / INTERIOR_RUN;
         for (int run = (lineBlock * WG_SIZE) + lid; run < runs; run += borderBlocksPerLine * WG_SIZE) {
             if (isBorderRow)
-                sumRowRun(COPY_BORDER_ROWS ? borderRowsCopy : input, fixedCoord, run * INTERIOR_RUN, width, height, sums, dc0, dc1);
+                sumRowRun(COPY_BORDER_ROWS ? borderRowsCopy : input, fixedCoord, run * INTERIOR_RUN, width, height, sums, dc0, dc1, center);
             else
-                sumColumnRun(input, fixedCoord, run * INTERIOR_RUN, width, height, sums, dc0, dc1, 1, 1);
+                sumColumnRun(input, fixedCoord, run * INTERIOR_RUN, width, height, sums, dc0, dc1, 1, 1, center);
         }
         __global ulong* output = shiftSums + (isBorderRow ? BORDER_ROWS_OFFSET : BORDER_COLS_OFFSET) + (shift0 * BORDER_SIZE) + border;
         reduceShiftSums(sums, num, output, BORDER_SIZE, scratch);
     }
 }
 
-// Single-launch kernel computing all inner and border shift sums
+// single-launch kernel computing all inner and border shift sums
 __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void me_shift_sums(__global const float* restrict input, __global const float* restrict borderRowsCopy,
     __global ulong* restrict shiftSums, const int width, const int height, const int interiorBlocks, const int borderBlocksPerLine, __local float* restrict scratch)
 {
@@ -906,7 +963,7 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void me_shift_sums
     const int localBlock = isBorder ? blockId - interiorBlocks : blockId;
     const int group = localBlock % SHIFT_GROUPS;
     const int groupBlock = localBlock / SHIFT_GROUPS;
-    // Branch per column shift group so ranges are compile time constants
+    // branch per column shift group so ranges are compile time constants
 #define SHIFT_GROUP(G)                                                                                                                             \
     if (group == (G)) {                                                                                                                          \
         shiftSumsGroup(input, borderRowsCopy, shiftSums, width, height, isBorder, groupBlock, interiorBlocks, borderBlocksPerLine, scratch, GROUP_FIRST_DC(G), \
@@ -944,7 +1001,7 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void me_shift_sums
 )CLC"
                                    R"CLC(
 
-// Converts a packed lower triangular index to row and column coordinates
+// converts a packed lower triangular index to row and column coordinates
 WM_INLINE int2 packedToRowCol(const int k) {
     int r = (int)(0.5f * (sqrt(1.0f + 8.0f * k) - 1.0f));
     if ((r * (r + 1)) / 2 > k)
@@ -954,7 +1011,7 @@ WM_INLINE int2 packedToRowCol(const int k) {
     return (int2)(r, k - (r * (r + 1)) / 2);
 }
 
-// Converts solver variable index to row-major coefficient index
+// converts solver variable index to row-major coefficient index
 WM_INLINE int coefficientIndex(const int k) {
     const int kPixel = k + (k >= WINDOW_CENTER);
     const int r = kPixel / WINDOW_SIZE;
@@ -962,8 +1019,26 @@ WM_INLINE int coefficientIndex(const int k) {
     return originalPixel - (originalPixel > WINDOW_CENTER);
 }
 
-// Builds one entry of the solver system from inner shift sums, borders, and corners
-WM_INLINE ulong buildSystemEntry(__global const float* restrict input, __global const ulong* restrict shiftSums, const int entry, const int width, const int height) {
+// rowLo and colLo include the border padding
+WM_INLINE ulong firstOrderSum(__global const float* restrict input, __global const ulong* restrict shiftSums, const int rowLo, const int colLo, const int width, const int height,
+    const float center) {
+    ulong fixedSum = shiftSums[FIRST_ORDER_SLOT];
+    #pragma unroll
+    for (int i = 0; i < 2 * PAD; i++)
+        fixedSum += shiftSums[BORDER_ROWS_OFFSET + (FIRST_ORDER_SLOT * BORDER_SIZE) + rowLo + i] + shiftSums[BORDER_COLS_OFFSET + (FIRST_ORDER_SLOT * BORDER_SIZE) + colLo + i];
+    float corners = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 2 * PAD; i++) {
+        const int r = borderToCoord(rowLo + i, height);
+        #pragma unroll
+        for (int j = 0; j < 2 * PAD; j++)
+            corners += clampedPixel(input, r, borderToCoord(colLo + j, width), width, height) - center;
+    }
+    return fixedSum + toFixed(corners);
+}
+
+// builds one entry of the solver system from inner shift sums, borders, and corners
+WM_INLINE ulong buildSystemEntry(__global const float* restrict input, __global const ulong* restrict shiftSums, const int entry, const int width, const int height, const float center) {
     const int rxOffset = (NEIGHB_SIZE * (NEIGHB_SIZE + 1)) / 2;
     int wa, wb;
     if (entry < rxOffset) {
@@ -977,7 +1052,7 @@ WM_INLINE ulong buildSystemEntry(__global const float* restrict input, __global 
         wa = ea + (ea >= WINDOW_CENTER);
         wb = WINDOW_CENTER;
     }
-    // Map window coordinates to shift offset, swapping direction if needed
+    // map window coordinates to shift offset, swapping direction if needed
     int baseRow = (wa % WINDOW_SIZE) - PAD, baseCol = (wa / WINDOW_SIZE) - PAD;
     int dr = (wb % WINDOW_SIZE) - (wa % WINDOW_SIZE), dc = (wb / WINDOW_SIZE) - (wa / WINDOW_SIZE);
     if (dc < 0 || (dc == 0 && dr < 0)) {
@@ -987,7 +1062,7 @@ WM_INLINE ulong buildSystemEntry(__global const float* restrict input, __global 
         dc = -dc;
     }
     const int shift = SHIFT_INDEX(dr, dc);
-    // Accumulate border sums across the contiguous window range
+    // accumulate border sums across the contiguous window range
     const int rowLo = baseRow + PAD;
     const int colLo = baseCol + PAD;
     ulong fixedSum = shiftSums[shift];
@@ -1001,42 +1076,45 @@ WM_INLINE ulong buildSystemEntry(__global const float* restrict input, __global 
         #pragma unroll
         for (int j = 0; j < 2 * PAD; j++) {
             const int c = borderToCoord(colLo + j, width);
-            corners += clampedPixel(input, r, c, width, height) * clampedPixel(input, r + dr, c + dc, width, height);
+            corners += (clampedPixel(input, r, c, width, height) - center) * (clampedPixel(input, r + dr, c + dc, width, height) - center);
         }
     }
-    return fixedSum + toScaledUlong(corners * PRODUCT_SCALE);
+    // undo centering here because the solver needs products of the original pixels
+    const ulong m = (ulong)center;
+    const ulong first = firstOrderSum(input, shiftSums, rowLo, colLo, width, height, center) + firstOrderSum(input, shiftSums, rowLo + dr, colLo + dc, width, height, center);
+    return fixedSum + toFixed(corners) + (m * first) + ((ulong)width * (ulong)height * m * m * (ulong)FIXED_SCALE);
 }
 
-// Assembles the solver matrix entries in parallel across work-items
+// assembles the solver matrix entries in parallel across work-items
 __kernel void me_build_system(__global const float* restrict input, __global const ulong* restrict shiftSums, __global ulong* restrict system, const int width, const int height) {
     const int entry = get_global_id(0);
     if (entry < ((NEIGHB_SIZE * (NEIGHB_SIZE + 1)) / 2) + NEIGHB_SIZE)
-        system[entry] = buildSystemEntry(input, shiftSums, entry, width, height);
+        system[entry] = buildSystemEntry(input, shiftSums, entry, width, height, (float)shiftSums[CENTER_SLOT]);
 }
 
 )CLC"
                                    R"CLC(
 
-// Emulated double precision using float2 (x = hi, y = lo) for roughly 48 bits of precision
+// emulated double precision using float2 (x = hi, y = lo) for roughly 48 bits of precision
 #pragma OPENCL FP_CONTRACT OFF
 
-// Exact sum of two floats using Dekker addition
+// exact sum of two floats using Dekker addition
 WM_INLINE float2 ffTwoSum(const float a, const float b) {
     const float s = a + b;
     const float v = s - a;
     return (float2)(s, (a - (s - v)) + (b - v));
 }
-// Fast exact sum when magnitude of a is greater than or equal to b
+// fast exact sum when magnitude of a is greater than or equal to b
 WM_INLINE float2 ffQuickTwoSum(const float a, const float b) {
     const float s = a + b;
     return (float2)(s, b - (s - a));
 }
-// Exact product of two floats using FMA
+// exact product of two floats using FMA
 WM_INLINE float2 ffTwoProd(const float a, const float b) {
     const float p = a * b;
     return (float2)(p, fma(a, b, -p));
 }
-// Exact conversion from ulong to float-float
+// exact conversion from ulong to float-float
 WM_INLINE float2 ffFromUlong(const ulong value) {
     const float h = convert_float_rte(value);
     return ffQuickTwoSum(h, (float)((long)value - convert_long(h)));
@@ -1047,14 +1125,14 @@ WM_INLINE float2 ffMul(const float2 a, const float2 b) {
     p.y = fma(a.x, b.y, fma(a.y, b.x, p.y));
     return ffQuickTwoSum(p.x, p.y);
 }
-// Computes c - a * b with fast error compensation for Cholesky updates
+// computes c - a * b with fast error compensation for Cholesky updates
 WM_INLINE float2 ffFnma(const float2 a, const float2 b, const float2 c) {
     const float ph = a.x * b.x;
     const float pl = fma(a.x, b.y, fma(a.y, b.x, fma(a.x, b.x, -ph)));
     const float2 s = ffTwoSum(c.x, -ph);
     return ffQuickTwoSum(s.x, s.y + (c.y - pl));
 }
-// Fast reciprocal square root refined with one float-float Newton step
+// fast reciprocal square root refined with one float-float Newton step
 WM_INLINE float2 ffRsqrt(const float2 v) {
     const float h = rsqrt(v.x);
     const float2 vh2 = ffMul(v, ffTwoProd(h, h));
@@ -1062,19 +1140,19 @@ WM_INLINE float2 ffRsqrt(const float2 v) {
     return ffQuickTwoSum(h, 0.5f * h * r);
 }
 
-// Blocked Cholesky solver in float-float arithmetic using panel updates
-// Panels factor 8 columns at a time, followed by a trailing submatrix update
+// blocked Cholesky solver in float-float arithmetic using panel updates
+// panels factor 8 columns at a time, followed by a trailing submatrix update
 #define NB                  8
 #define PACKED_SIZE         ((NEIGHB_SIZE * (NEIGHB_SIZE + 1)) / 2)
 #define SYSTEM_SIZE         (PACKED_SIZE + NEIGHB_SIZE)
-// Dense panel buffer for trailing submatrix update
+// dense panel buffer for trailing submatrix update
 #define PANEL_STRIDE        ((2 * NB) + 4)
 #define PANEL_SIZE          ((NEIGHB_SIZE - NB) * PANEL_STRIDE)
 #define ROWS_PER_ITEM       ((NEIGHB_SIZE + WG_SIZE - 1) / WG_SIZE)
 
 WM_INLINE int packedIndex(const int r, const int c) { return ((r * (r + 1)) / 2) + c; }
 
-// Updates trailing submatrix A22 using outer product of panel L21
+// updates trailing submatrix A22 using outer product of panel L21
 WM_INLINE void choleskyTrailingUpdate(__local float2* restrict sA, __local const float* restrict sPanel, const int k0) {
     const int first = k0 + NB;
     const int rows = NEIGHB_SIZE - first;
@@ -1090,7 +1168,7 @@ WM_INLINE void choleskyTrailingUpdate(__local float2* restrict sA, __local const
             vstore4(rowJ[v], v, pj);
         }
         const int index = packedIndex(first + coords.x, first + coords.y);
-        // Accumulate low parts first and normalize once at the end
+        // accumulate low parts first and normalize once at the end
         const float2 acc = sA[index];
         float hi = acc.x, lo = acc.y;
         #pragma unroll
@@ -1105,7 +1183,7 @@ WM_INLINE void choleskyTrailingUpdate(__local float2* restrict sA, __local const
     }
 }
 
-// Solves Rx * x = rx using blocked Cholesky decomposition in local memory
+// solves Rx * x = rx using blocked Cholesky decomposition in local memory
 __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void me_solve_system(__global const ulong* restrict system, __global ulong* restrict shiftSums,
     __global ulong* restrict embedSums, __global float* restrict X, __global int* restrict stopFlag)
 {
@@ -1153,7 +1231,7 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void me_solve_syst
             #pragma unroll
             for (int m = 0; m < ROWS_PER_ITEM; m++) {
                 const int row = k0 + lid + (m * WG_SIZE);
-                // Scale panel entries by inverse pivot square root
+                // scale panel entries by inverse pivot square root
                 l[m] = ffMul(a[m][k], inv);
                 if (row == k0 + k) {
                     const float2 y = ffMul(b[m], inv);
@@ -1207,7 +1285,7 @@ __kernel __attribute__((reqd_work_group_size(WG_SIZE, 1, 1))) void me_solve_syst
         }
     }
 
-    // Backward substitution L^T * x = y across work-items
+    // backward substitution L^T * x = y across work-items
     float2 y[ROWS_PER_ITEM];
     #pragma unroll
     for (int m = 0; m < ROWS_PER_ITEM; m++) {

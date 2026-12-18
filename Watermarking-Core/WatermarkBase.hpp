@@ -3,8 +3,32 @@
 #include "buffer.hpp"
 #include "CheckedSize.hpp"
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <utility>
+
+// delay the GPU read until the caller checks the result
+class EmbedMark {
+  public:
+    EmbedMark() = default;
+#if defined(_USE_GPU_)
+    explicit EmbedMark(const SumBuffer& embedSums) : sums(embedSums.clone()) {}
+    bool added() const {
+        uint64_t values[4] = {};
+        sums.toHost(values);
+        return values[2] == 0;
+    }
+
+  private:
+    SumBuffer sums;
+#else
+    explicit EmbedMark(const bool added) : addedWatermark(added) {}
+    bool added() const { return addedWatermark; }
+
+  private:
+    bool addedWatermark = false;
+#endif
+};
 
 /*!
  *  \brief  Base class for watermark computation and detection
@@ -40,6 +64,10 @@ class WatermarkBase {
     virtual void makeWatermark(const ImageBuffer& inputGrayImage, ImageOutputBuffer& output, const Layout outputLayout) = 0;
 
     virtual float detectWatermark(const ImageBuffer& inputImage) = 0;
+
+    virtual EmbedMark embedMark() const = 0;
+
+    virtual uint64_t skippedEmbeds() const = 0;
 
     // watermark: rows x cols standard normal values generated with ChaCha20 and Box-Muller
     // implementation lives in cpp file, nvcc hangs when parsing generation in header

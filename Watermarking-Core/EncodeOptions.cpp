@@ -36,6 +36,8 @@ const AVCodec* findVideoEncoder(const std::string& name, const bool hardware) {
     const AVCodec* codec = avcodec_find_encoder_by_name(name.c_str());
     if (!codec)
         throw std::runtime_error("Encoder not found: '" + name + "' (check the video encoder options)");
+    if (codec->type != AVMEDIA_TYPE_VIDEO)
+        throw std::runtime_error("'" + name + "' is not a video encoder (check the video encoder options)");
     const bool isHardware = (codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID)) != 0;
     if (hardware != isHardware)
         throw std::runtime_error(hardware ? "Hardware encoding is selected, but '" + name + "' is a software encoder. Choose a hardware encoder or turn hardware encoding off."

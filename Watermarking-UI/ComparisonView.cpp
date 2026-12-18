@@ -71,7 +71,7 @@ void ComparisonView::paintEvent(QPaintEvent*) {
     painter.drawImage(target, watermarked_);
     painter.restore();
 
-    // Both images share one target rectangle, the divider changes only clipping
+    // both images share one target rectangle, the divider changes only clipping
     painter.setPen(QPen(themePalette().divider, 2));
     painter.drawLine(splitX, 0, splitX, height());
     painter.setBrush(themePalette().divider);

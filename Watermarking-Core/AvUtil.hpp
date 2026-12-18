@@ -14,6 +14,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -35,6 +36,13 @@ extern "C" {
 }
 
 namespace video_utils {
+
+template <typename T>
+T* checkedAlloc(T* allocated) {
+    if (allocated == nullptr)
+        throw std::bad_alloc();
+    return allocated;
+}
 
 // deterministic input or option failure that will fail identically on every GPU
 struct NonRetryableMediaError : std::runtime_error {
@@ -73,7 +81,7 @@ inline void dropReencodedStreamTags(AVDictionary** metadata) {
         if (stale)
             staleKeys.emplace_back(key);
     }
-    // Dictionary edits invalidate the iterator
+    // dictionary edits invalidate the iterator
     for (const std::string& key : staleKeys)
         av_dict_set(metadata, key.c_str(), nullptr, AV_DICT_MATCH_CASE);
 }

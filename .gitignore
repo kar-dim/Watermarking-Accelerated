@@ -367,5 +367,5 @@ FodyWeavers.xsd
 *.avi
 
 
-# Local video samples are not redistributed
+# local video samples are not redistributed
 /samples/videos/

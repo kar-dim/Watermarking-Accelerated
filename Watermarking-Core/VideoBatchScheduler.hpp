@@ -63,7 +63,7 @@ class VideoBatchScheduler {
             }
             bool backup = false;
             if (!next && accelerateFinal_) {
-                // Keep GPUs free for queued files, duplicate work only for the last unfinished video
+                // keep GPUs free for queued files, duplicate work only for the last unfinished video
                 Record* candidate = nullptr;
                 bool blocked = false;
                 for (auto& [id, record] : records_) {
@@ -87,7 +87,7 @@ class VideoBatchScheduler {
             }
             if (next) {
                 const auto attempt = ++next->attempts;
-                // Retried files and final backups must not run twice on the same device
+                // retried files and final backups must not run twice on the same device
                 next->tried.insert(device);
                 Active execution;
                 execution.device = device;
@@ -103,7 +103,7 @@ class VideoBatchScheduler {
                 changed_.notify_all();
                 return Claim{next->view.id, attempt, device, backup, stop};
             }
-            // Completed row may still have a losing attempt shutting down
+            // completed row may still have a losing attempt shutting down
             const bool unsettled = std::ranges::any_of(records_, [](const auto& item) { return !terminal(item.second.view.state) || !item.second.active.empty(); });
             if (!unsettled)
                 return {};
@@ -120,7 +120,7 @@ class VideoBatchScheduler {
         found->second.view = view;
         found->second.view.deviceIndex = claim.device;
         found->second.view.attempt = claim.attempt;
-        // One visible row follows the furthest attempt while each attempt keeps its own progress
+        // one visible row follows the furthest attempt while each attempt keeps its own progress
         const Active* furthest = &record.active.begin()->second;
         for (const auto& [attempt, active] : record.active)
             if (active.view.progress.frames > furthest->view.progress.frames)
@@ -136,7 +136,7 @@ class VideoBatchScheduler {
         auto& execution = record.active.at(claim.attempt);
         bool accepted = false;
         if (!terminal(record.view.state) && !cancelled_ && !record.skip && !execution.stop.stop_requested()) {
-            // Publication and winner selection share this lock
+            // publication and winner selection share this lock
             publish();
             record.view = preserveRevision(record, result);
             record.view.id = claim.id;

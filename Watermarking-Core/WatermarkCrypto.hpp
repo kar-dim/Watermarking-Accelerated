@@ -25,7 +25,7 @@ inline float toUniformFloat(const uint64_t x) { return (x >> 40) * 0x1.0p-24f + 
 // 2 * pi for the Box-Muller transform
 using CommonUtils::kTwoPi;
 
-// The reference Box-Muller transform: the AVX2 / AVX-512 functions below and the CUDA / OpenCL generation kernels repeat exactly these
+// the reference Box-Muller transform: the AVX2 / AVX-512 functions below and the CUDA / OpenCL generation kernels repeat exactly these
 // operations (same fma, same rounding, correctly rounded sqrt), every backend generates the same bits
 namespace detail {
 // natural logarithm (Cephes polynomial)

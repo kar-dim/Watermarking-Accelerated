@@ -24,7 +24,7 @@ void VideoBatchWorker::run() {
 
 void VideoBatchWorker::onUpdate(const WatermarkCore::VideoBatchUpdate& update) {
     const std::lock_guard lock(mutex_);
-    // Coalesce fast worker updates instead of adding one Qt event for every change
+    // coalesce fast worker updates instead of adding one Qt event for every change
     auto& saved = pending_[update.id];
     if (update.revision > saved.revision)
         saved = update;

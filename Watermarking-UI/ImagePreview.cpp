@@ -32,7 +32,7 @@ void ImagePreviewView::paintEvent(QPaintEvent* event) {
     painter.drawImage(target, image_);
 }
 
-// Copy or hand off original pixel buffer into a QImage for side by side preview
+// copy or hand off original pixel buffer into a QImage for side by side preview
 QImage originalPreviewFromSession(WatermarkCore::ImageSession* session) {
     WatermarkCore::OriginalPixelData pixels = WatermarkCore::takeOriginalPixelData(session);
     if (pixels.pixels.empty() || pixels.width <= 0 || pixels.height <= 0)
@@ -51,7 +51,7 @@ QImage originalPreviewFromSession(WatermarkCore::ImageSession* session) {
     return preview;
 }
 
-// Let the core write its session pixels straight into Qt's display buffer (converted on the GPU for the GPU backends)
+// let the core write its session pixels straight into Qt's display buffer (converted on the GPU for the GPU backends)
 QImage imagePreviewFromSession(const WatermarkCore::ImageSession* session) {
     QImage preview;
     updatePreviewFromSession(session, preview);

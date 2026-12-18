@@ -210,7 +210,7 @@ TEST(VideoBatchSchedulerTest, FailReturnsLandedStateAcrossBackupRetryAndFailure)
     const auto primary = withBackup.claim(0), backup = withBackup.claim(1);
     ASSERT_TRUE(primary);
     ASSERT_TRUE(backup);
-    // Backup attempt remains active, fail keeps active state over Retrying/Failed
+    // backup attempt remains active, fail keeps active state over Retrying/Failed
     const VideoBatchState active = withBackup.fail(*primary, "device error", true);
     EXPECT_TRUE(active == VideoBatchState::Probing || active == VideoBatchState::Processing);
     EXPECT_EQ(withBackup.fail(*backup, "both failed", true), VideoBatchState::Failed);

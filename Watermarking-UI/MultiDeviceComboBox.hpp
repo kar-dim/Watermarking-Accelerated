@@ -69,7 +69,7 @@ class MultiDeviceComboBox : public QComboBox {
     }
 
     bool eventFilter(QObject* watched, QEvent* event) override {
-        // Consume row clicks before QComboBox closes the popup after the first choice
+        // consume row clicks before QComboBox closes the popup after the first choice
         if (watched == view()->viewport() && (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease)) {
             auto* mouse = static_cast<QMouseEvent*>(event);
             if (mouse->button() == Qt::LeftButton) {

@@ -28,7 +28,7 @@ bool detectAvx512() {
     if ((_xgetbv(0) & 0xe6) != 0xe6)
         return false;
     __cpuidex(info, 7, 0);
-    // The compiler may use any of F, DQ, CD, BW and VL in the AVX-512 source file
+    // the compiler may use any of F, DQ, CD, BW and VL in the AVX-512 source file
     constexpr uint32_t features = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
     return (static_cast<uint32_t>(info[1]) & features) == features;
 }

@@ -30,7 +30,7 @@ class KernelBuilder {
         return *this;
     }
 
-    /*! \brief build the cl::Kernel object */
+    /*! \brief Build the cl::Kernel object */
     cl::Kernel build() const;
 };
 
@@ -107,7 +107,7 @@ using GenerationKernelCache = DeviceProgramCache<buildGenerationKernels>;
 // watermark generation (ChaCha20 + Box-Muller): "numElements" half values from the ChaCha20 start state
 void launchGenerateWatermarkKernel(const std::array<uint32_t, 16>& baseState, const cl::Buffer& watermark, const int64_t numElements, cl::CommandQueue& queue);
 
-// TEST ONLY kernel: the Box-Muller transform of the generation kernel on (x1, x2) pairs of 24-bit random values, writes (z0, z1) pairs
+// test only kernel: the Box-Muller transform of the generation kernel on (x1, x2) pairs of 24-bit random values, writes (z0, z1) pairs
 void launchBoxMullerKernel(const cl::Buffer& randomPairs, const cl::Buffer& normals, const int pairs, cl::CommandQueue& queue);
 
 // calculate the maximum power of two work group size for a device

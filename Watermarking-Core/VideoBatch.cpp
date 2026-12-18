@@ -55,7 +55,7 @@ class JobObserver : public VideoObserver {
         update.progress = progress;
         if (progress.state == VideoState::Processing || progress.state == VideoState::Finalizing)
             update.state = VideoBatchState::Processing;
-        // Keep file progress below 100% until the scheduler publishes a winning output
+        // keep file progress below 100% until the scheduler publishes a winning output
         if (progress.state == VideoState::Completed)
             update.progress.fraction = .999;
         notify();
@@ -133,8 +133,9 @@ std::vector<VideoBatchJob> prepareVideoBatch(const std::vector<std::string>& inp
     std::string suffix = extension;
     if (!suffix.empty() && suffix.front() == '.')
         suffix.erase(0, 1);
-    if (!detect)
-        validateVideoOutputPath("output." + suffix);
+    std::transform(suffix.begin(), suffix.end(), suffix.begin(), [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (!detect && suffix != "mkv" && suffix != "mp4")
+        throw std::invalid_argument("Video batch output format must be mkv or mp4");
     const fs::path output = normalized(video_utils::pathFromUtf8(outputDirectory));
     fs::create_directories(output);
     if (!fs::is_directory(output))
@@ -212,7 +213,7 @@ VideoBatchSummary runVideoBatch(const VideoBatchSettings& settings, const std::v
     const auto report = [&] {
         if (!observer)
             return;
-        // User callbacks share one lock and run outside the scheduler lock
+        // user callbacks share one lock and run outside the scheduler lock
         const std::lock_guard lock(reportMutex);
         if (observerError)
             return;
@@ -288,7 +289,7 @@ VideoBatchSummary runVideoBatch(const VideoBatchSettings& settings, const std::v
     }
     report();
     const int cpuStages = std::max(1, (settings.video.useHwDecoder ? 0 : 1) + (!settings.detect && !settings.video.useHwEncoder ? 1 : 0));
-    // Decode, filters and encode share CPU time across all selected GPU workers
+    // decode, filters and encode share CPU time across all selected GPU workers
     const int cpuThreads = settings.video.cpuThreads > 0 ? settings.video.cpuThreads
                            : devices.size() > 1          ? std::max(1, static_cast<int>(std::thread::hardware_concurrency()) / static_cast<int>(devices.size() * cpuStages))
                                                          : 0;
@@ -317,7 +318,7 @@ VideoBatchSummary runVideoBatch(const VideoBatchSettings& settings, const std::v
 #endif
                     while (const auto claim = scheduler->claim(device.index)) {
                         const auto& job = *byId.at(claim->id);
-                        // Each attempt owns a separate file, only the scheduler can publish the winner
+                        // each attempt owns a separate file, only the scheduler can publish the winner
                         OutputFile staged;
                         std::ofstream csv;
                         bool retryable = false;

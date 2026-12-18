@@ -355,7 +355,7 @@ void WatermarkingUI::updateVideoBatchSelection() {
         videoBatchHardwareOptions.insert(videoBatchOptionsDevice, videoBatchEncoderOptions->text());
     const auto devices = videoBatchDevices->selectedDevices();
     {
-        // Rebuilding the picker must not save encoder text against the wrong GPU
+        // rebuilding the picker must not save encoder text against the wrong GPU
         const QSignalBlocker block(videoBatchEncoderDevice);
         videoBatchEncoderDevice->clear();
         for (const int device : devices)

@@ -35,7 +35,7 @@ class OclArray {
 
     void freeArray() {
         if (mem) {
-            // The caller's thread may now have a different GPU selected!
+            // the caller's thread may now have a different GPU selected!
             owner->releaseBuffer(bytes(), mem);
             mem = nullptr;
         }

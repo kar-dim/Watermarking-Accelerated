@@ -26,7 +26,7 @@ struct ThemePalette {
     QColor dividerInk = QColor("#181818");
 };
 
-// Return the theme color palette tailored to the active compute backend
+// return the theme color palette tailored to the active compute backend
 inline const ThemePalette& themePalette() {
     static const ThemePalette palette = [] {
         const std::string backend = WatermarkCore::getBackendName();

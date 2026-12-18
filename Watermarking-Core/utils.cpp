@@ -5,6 +5,7 @@
 #include "ImageFileBuffer.hpp"
 #include "ImagePixels.hpp"
 #include "include/Utf8Path.hpp"
+#include "OutputFile.hpp"
 #include "TinyEXIF.h"
 #include "utils.hpp"
 #include <algorithm>
@@ -13,11 +14,14 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+#include <webp/encode.h>
 #include <zlib.h>
 
 #if defined(_USE_OPENCL_)
@@ -179,6 +183,32 @@ void savePng(const Gray8BufferIO& image, const string& path) {
     checkError(!file, "Unable to write the image file: " + path);
 }
 
+void saveWebp(const Gray8BufferIO& image, const string& path) {
+    checkError(image.width() > WEBP_MAX_DIMENSION || image.height() > WEBP_MAX_DIMENSION, "Image dimensions exceed the WebP limit");
+    const int planes = image.spectrum();
+    checkError(planes != 1 && planes != 3 && planes != 4, "WebP requires grayscale, RGB or RGBA pixels");
+    const int channels = planes == 4 ? 4 : 3;
+    const int stride = image.width() * channels;
+    std::vector<uint8_t> pixels(static_cast<size_t>(stride) * image.height());
+    for (int y = 0; y < image.height(); y++) {
+        const uint8_t* red = image.data(0, y, 0, 0);
+        const uint8_t* green = planes == 1 ? red : image.data(0, y, 0, 1);
+        const uint8_t* blue = planes == 1 ? red : image.data(0, y, 0, 2);
+        const uint8_t* alpha = planes == 4 ? image.data(0, y, 0, 3) : nullptr;
+        ImagePixels::interleaveRow(red, green, blue, alpha, pixels.data() + static_cast<size_t>(y) * stride, image.width(), channels);
+    }
+
+    uint8_t* encoded = nullptr;
+    const auto encode = planes == 4 ? WebPEncodeRGBA : WebPEncodeRGB;
+    const size_t size = encode(pixels.data(), image.width(), image.height(), stride, 100.0f, &encoded);
+    const std::unique_ptr<uint8_t, decltype(&WebPFree)> data(encoded, WebPFree);
+    checkError(!data || !size, "WebP encoding failed");
+    std::ofstream file(WatermarkCore::pathFromUtf8(path), std::ios::binary);
+    file.write(reinterpret_cast<const char*>(data.get()), static_cast<std::streamsize>(size));
+    file.close();
+    checkError(!file, "Unable to write the WebP image file");
+}
+
 // save image using encoder for file extension
 void saveCimgByExtension(const Gray8BufferIO& cimgToSave, const string& path) {
     const string extension = lowercaseExtension(path);
@@ -191,12 +221,28 @@ void saveCimgByExtension(const Gray8BufferIO& cimgToSave, const string& path) {
         checkError(cimgToSave.spectrum() == 4, "JPEG format does not support an alpha channel, save as PNG, TIFF or WebP instead: " + path);
         cimgToSave.save_jpeg(path.c_str());
     } else if (extension == "webp") {
-        cimgToSave.save_webp(path.c_str());
+        saveWebp(cimgToSave, path);
     } else if (extension == "tif" || extension == "tiff") {
         cimgToSave.save_tiff(path.c_str(), 20);
     } else {
         throw std::runtime_error("Unsupported image format: " + extension);
     }
+}
+
+unsigned int pnmMaxValue(std::istream& input) {
+    input.clear();
+    input.seekg(2);
+    unsigned int values[3]{};
+    for (unsigned int& value : values) {
+        for (int c = input.peek(); c == '#' || std::isspace(c); c = input.peek()) {
+            if (c == '#')
+                input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+            else
+                input.get();
+        }
+        checkError(!(input >> value), "Invalid PNM header");
+    }
+    return values[2];
 }
 
 // unhandled orientations skip rotation
@@ -219,9 +265,11 @@ Gray8BufferIO loadImage8(const string& imageFile) {
         image.load_png(imageFile.c_str(), &bitsPerValue);
     else if (matches("II*\0", 4) || matches("MM\0*", 4) || matches("II+\0", 4) || matches("MM\0+", 4))
         image.load_tiff(imageFile.c_str(), 0, 0, 1, &bitsPerValue);
-    else if (header[0] == 'P' && header[1] >= '1' && header[1] <= '6')
+    else if (header[0] == 'P' && header[1] >= '1' && header[1] <= '6') {
+        // CImg keeps only the low byte of 16-bit PNM samples
+        checkError(header[1] != '1' && header[1] != '4' && pnmMaxValue(input) > 255, "Unsupported image: 16 bits per sample, only 8-bit images are supported");
         image.load_pnm(imageFile.c_str());
-    else if (jpeg)
+    } else if (jpeg)
         image.load_jpeg(imageFile.c_str());
     else if (matches("BM", 2))
         image.load_bmp(imageFile.c_str());
@@ -334,11 +382,27 @@ std::vector<uint8_t> readJpegFile(const string& imageFile) {
 } // namespace
 #endif
 
+namespace {
+void checkAlphaFormat(const string& path, const bool hasAlpha) {
+    const string extension = lowercaseExtension(path);
+    if (hasAlpha && (extension == "bmp" || extension == "jpg" || extension == "jpeg"))
+        throw std::runtime_error((extension == "bmp" ? "BMP" : "JPEG") + string(" format does not support an alpha channel, save as PNG, TIFF or WebP instead: ") + path);
+}
+} // namespace
+
+void InternalUtils::saveImageAtomic(const string& imagePath, const string& suffix, const ImageOutputBuffer& watermark, const std::vector<uint8_t>& alphaChannel) {
+    const string finalPath = addSuffixBeforeExtension(imagePath, suffix);
+    // check here to show the requested filename in errors
+    checkAlphaFormat(finalPath, !alphaChannel.empty());
+    OutputFile output;
+    output.prepare(finalPath, true);
+    InternalUtils::saveImage(output.path(), "", watermark, alphaChannel);
+    output.commit();
+}
+
 void InternalUtils::saveImage(const string& imagePath, const string& suffix, const ImageOutputBuffer& watermark, const std::vector<uint8_t>& alphaChannel, [[maybe_unused]] const bool parallel) {
     const string watermarkedFile = addSuffixBeforeExtension(imagePath, suffix);
-    const string extension = lowercaseExtension(watermarkedFile);
-    if (!alphaChannel.empty() && (extension == "bmp" || extension == "jpg" || extension == "jpeg"))
-        throw std::runtime_error((extension == "bmp" ? "BMP" : "JPEG") + string(" format does not support an alpha channel, save as PNG, TIFF or WebP instead: ") + watermarkedFile);
+    checkAlphaFormat(watermarkedFile, !alphaChannel.empty());
 #if defined(_USE_GPU_)
     const int rows = watermark.getRows();
     const int cols = watermark.getCols();
@@ -355,7 +419,9 @@ void InternalUtils::saveImage(const string& imagePath, const string& suffix, con
     if (!hasAlpha && hasJpegExtension(watermarkedFile)) {
         if (const std::vector<uint8_t> jpeg = nvjpeg_utils::encode(rowMajor, stream); !jpeg.empty()) {
             std::ofstream file(watermarkedFile, std::ofstream::binary);
-            checkError(!file.write(reinterpret_cast<const char*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size())), "Unable to write the image file: " + watermarkedFile);
+            file.write(reinterpret_cast<const char*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+            file.close();
+            checkError(!file, "Unable to write the image file: " + watermarkedFile);
             return;
         }
     }

@@ -9,7 +9,7 @@
  *  \author Dimitris Karatzas
  */
 
-// Match zimg's extended curves outside [0, 1], clip only after converting back to YUV
+// match zimg's extended curves outside [0, 1], clip only after converting back to YUV
 __device__ __forceinline__ float curveLerp(const float2* __restrict__ lut, const float x) {
     const float idx = clamp(x, 0.0f, 2.0f) * 1023.0f;
     const int i0 = __float2int_rd(idx);
@@ -26,7 +26,7 @@ __device__ __forceinline__ float mobiusTonemap(const float x, const float mobA, 
     return mobK * (x + mobA) * __frcp_rn(x + mobB);
 }
 
-// Match FFmpeg's zscale and Mobius chain, keep chroma precision until YUV conversion
+// match FFmpeg's zscale and Mobius chain, keep chroma precision until YUV conversion
 __device__ __forceinline__ float3 hdrPixelToSdrRgb(const uint16_t y10, const float2 chroma, const float mobA, const float mobB, const float mobK) {
     // 10-bit limited range -> normalized [0,1] / [-0.5,0.5]
     const float Y2020 = fmaf(static_cast<float>(y10), 1.0f / 876.0f, -64.0f / 876.0f);
@@ -40,14 +40,14 @@ __device__ __forceinline__ float3 hdrPixelToSdrRgb(const uint16_t y10, const flo
     float R = curveLerp(pqEotfPairs.entries, Rp);
     float G = curveLerp(pqEotfPairs.entries, Gp);
     float B = curveLerp(pqEotfPairs.entries, Bp);
-    // Highlight desaturation
+    // highlight desaturation
     constexpr float desat = 2.0f;
     const float luma2020 = fmaf(0.2627f, R, fmaf(0.6780f, G, 0.0593f * B));
-    const float overbright = fmaxf(luma2020 - desat, 1e-6f) * __frcp_rn(fmaxf(luma2020, 1e-6f)); // Fast reciprocal
+    const float overbright = fmaxf(luma2020 - desat, 1e-6f) * __frcp_rn(fmaxf(luma2020, 1e-6f)); // fast reciprocal
     R = fmaf(overbright, luma2020 - R, R);
     G = fmaf(overbright, luma2020 - G, G);
     B = fmaf(overbright, luma2020 - B, B);
-    // Hue-preserving Mobius tone mapping applied uniformly across channels, not clipped (like vf_tonemap)
+    // hue-preserving Mobius tone mapping applied uniformly across channels, not clipped (like vf_tonemap)
     const float sig = fmaxf(fmaxf(R, G), B);
     if (sig > 1e-6f) {
         const float scale = mobiusTonemap(sig, mobA, mobB, mobK) * __frcp_rn(sig);
@@ -57,18 +57,19 @@ __device__ __forceinline__ float3 hdrPixelToSdrRgb(const uint16_t y10, const flo
     } else {
         R = G = B = 0.0f;
     }
-    // Convert BT.2020 color gamut to BT.709
+    // convert BT.2020 color gamut to BT.709
     const float R7 = fmaf(1.6605f, R, fmaf(-0.5876f, G, -0.0728f * B));
     const float G7 = fmaf(-0.1246f, R, fmaf(1.1329f, G, -0.0083f * B));
     const float B7 = fmaf(-0.0182f, R, fmaf(-0.1006f, G, 1.1187f * B));
-    // Apply BT.1886 display gamma curve
+    // apply BT.1886 display gamma curve
     return make_float3(curveLerp(bt1886Pairs.entries, R7), curveLerp(bt1886Pairs.entries, G7), curveLerp(bt1886Pairs.entries, B7));
 }
 
 __global__ void apply_watermark_row_major(
-    const float* __restrict__ input, const __half* __restrict__ u, const uint64_t* __restrict__ sumSq, uint8_t* __restrict__ output, const float strengthNumerator, const int width, const int height) {
+    const float* __restrict__ input, const __half* __restrict__ u, uint64_t* __restrict__ sumSq, uint8_t* __restrict__ output, const float strengthNumerator, const int width, const int height) {
     __shared__ uint8_t tile[32][36];
     const float strength = embedStrength(sumSq, strengthNumerator);
+    recordStrength(sumSq, strength);
     const int row = blockIdx.x * 32 + threadIdx.x;
     const int col = blockIdx.y * 32 + threadIdx.y;
 #pragma unroll
@@ -286,7 +287,7 @@ __global__ void __launch_bounds__(256) planar10HdrToSdr(const uint16_t* __restri
     p010HdrToSdrImpl<true>(ySrc, yPitchBytes, uvSrc, uvPitchBytes, yDst, yDstPitch, lumaDst, uvDst, uvDstPitch, width, height, siteX, siteY, mobA, mobB, mobK);
 }
 
-// // The CUDA watermark generation. For bit-exactness we use fma(), correctly rounded sqrt and explicit fmaf
+// // the CUDA watermark generation. For bit-exactness we use fma(), correctly rounded sqrt and explicit fmaf
 namespace {
 __device__ __forceinline__ uint32_t rotl(const uint32_t value, const int shift) { return __funnelshift_l(value, value, shift); }
 
@@ -402,7 +403,7 @@ __global__ void generate_watermark(const ChaChaState baseState, __half* __restri
         x[i] += (i == 12 || i == 13) ? counter[i - 12] : baseState.words[i];
 
     // the block is eight 64-bit values (little endian word pairs), pair j uses top 24 bits of values 2j and 2j + 1: high words >> 8
-    // The 8 values as half, two per word (the first one in the low bits, the memory order)
+    // the 8 values as half, two per word (the first one in the low bits, the memory order)
     uint32_t packed[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) {

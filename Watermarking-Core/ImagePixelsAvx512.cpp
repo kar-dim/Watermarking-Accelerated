@@ -23,7 +23,7 @@ void interleaveBlockAvx512(
         rgba = _mm512_or_si512(rgba, _mm512_slli_epi32(a, 24));
         _mm512_storeu_si512(dst + offset * 4, rgba);
     } else {
-        // Byte shuffles stop at 128-bit lanes, dword permute closes the gaps
+        // byte shuffles stop at 128-bit lanes, dword permute closes the gaps
         const __m512i packed = _mm512_shuffle_epi8(rgba, _mm512_broadcast_i32x4(rgbMask));
         _mm512_mask_storeu_epi32(dst + offset * 3, 0x0fff, _mm512_permutexvar_epi32(packedIndices, packed));
     }

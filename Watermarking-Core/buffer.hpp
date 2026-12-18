@@ -16,6 +16,7 @@ using ImageOutputBuffer = CudaArray<uint8_t>;
 using Gray8Buffer = CudaArray<uint8_t>;
 using Gray16Buffer = CudaArray<uint16_t>;
 using FlagBuffer = CudaArray<int32_t>;
+using SumBuffer = CudaArray<uint64_t>;
 #elif defined(_USE_OPENCL_)
 #include "OclArray.hpp"
 #include "opencl_init.h"
@@ -26,6 +27,7 @@ using ImageOutputBuffer = OclArray<uint8_t>;
 using Gray8Buffer = OclArray<uint8_t>;
 using Gray16Buffer = OclArray<uint16_t>;
 using FlagBuffer = OclArray<int32_t>;
+using SumBuffer = OclArray<uint64_t>;
 #elif defined(_USE_EIGEN_)
 #include "ImageEigenBuffer.hpp"
 #include "ImageEigenOutputBuffer.hpp"

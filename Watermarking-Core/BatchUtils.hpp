@@ -38,7 +38,7 @@ struct PathLess {
 };
 
 inline bool lostDevice([[maybe_unused]] const std::exception& error) {
-    // Retire a device only for driver failures, bad input file must not disable its GPU
+    // retire a device only for driver failures, bad input file must not disable its GPU
 #if defined(_USE_OPENCL_)
     if (const auto* value = dynamic_cast<const cl::Error*>(&error))
         return value->err() == CL_DEVICE_NOT_AVAILABLE || value->err() == CL_DEVICE_NOT_FOUND;

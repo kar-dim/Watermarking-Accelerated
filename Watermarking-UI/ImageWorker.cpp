@@ -44,7 +44,9 @@ void SingleImageWorker::run() {
         }
         embedImage(session.get());
         finish();
-        // Copy the embedded pixels once, saving later uses the same session output
+        if (!embedAddedWatermark(session.get()))
+            throw std::runtime_error("The image has too little variation in brightness to embed a watermark.");
+        // copy the embedded pixels once, saving later uses the same session output
         preview_ = imagePreviewFromSession(session.get());
         if (preview_.isNull())
             throw std::runtime_error("Could not create the watermarked preview");

@@ -43,7 +43,7 @@ bool terminal(const ImageBatchState state) { return state == ImageBatchState::Co
 
 #if defined(_USE_GPU_)
 constexpr std::size_t saveMemoryBudget(const std::size_t memoryBytes) {
-    // Queued saves keep GPU buffers alive while the next image is processed (512 MB)
+    // queued saves keep GPU buffers alive while the next image is processed (512 MB)
     constexpr std::size_t maxSaveBytes = 512ull << 20;
     return std::clamp<std::size_t>(memoryBytes / 8, 1, maxSaveBytes);
 }
@@ -175,7 +175,7 @@ class Queue {
             return;
         ImageBatchUpdate value;
         {
-            // Read the row after taking the callback lock to avoid sending an older state last
+            // read the row after taking the callback lock to avoid sending an older state last
             const std::lock_guard lock(mutex);
             if (rows[index].revision <= reported[index])
                 return;
@@ -357,7 +357,7 @@ ImageBatchSummary runImageBatch(const ImageBatchSettings& settings, const std::v
                     CudaStreamManager::getInstance().getComputeStream();
                     std::size_t freeBytes = 0, totalBytes = 0;
                     CUDA_CHECK(cudaMemGetInfo(&freeBytes, &totalBytes));
-                    // Each prefetch can hold decoded pixels, luma and JPEG scratch at once
+                    // each prefetch can hold decoded pixels, luma and JPEG scratch at once
                     constexpr std::size_t estimatedBytesPerPrefetch = 2ull << 30;
                     prefetchDepth = std::clamp<std::size_t>(freeBytes / estimatedBytesPerPrefetch, 1, depth);
                     if (!settings.detect)
@@ -366,12 +366,12 @@ ImageBatchSummary runImageBatch(const ImageBatchSettings& settings, const std::v
                     initializeEnvironment(0);
 #endif
                     auto session = createImageSession(settings.password, settings.p, settings.psnr);
-                    // The saver must join before staged files are destroyed during error cleanup
+                    // the saver must join before staged files are destroyed during error cleanup
                     std::map<std::size_t, std::unique_ptr<OutputFile>> staged;
                     std::optional<ImageSaver> saver;
                     if (!settings.detect)
                         saver.emplace(saveSlots, saveMemory);
-                    // A fast GPU must not consume a short batch while another selected GPU is still starting
+                    // a fast GPU must not consume a short batch while another selected GPU is still starting
                     arrival.wait();
                     const auto reportSaves = [&](const auto& results) {
                         for (const auto& result : results) {
@@ -478,7 +478,7 @@ ImageBatchSummary runImageBatch(const ImageBatchSettings& settings, const std::v
                             queue.update(next.id, ImageBatchState::Failed, error.what());
                         }
                     }
-                    // A retired worker releases all loads and saves before another GPU can retry its unfinished jobs
+                    // a retired worker releases all loads and saves before another GPU can retry its unfinished jobs
                     pending.clear();
                     if (saver)
                         reportSaves(saver->finish());

@@ -14,7 +14,7 @@ void makePreview(const uint8_t* source, uint8_t* preview, size_t pixelCount, int
 // serial row interleave safe on async save and background threads
 void interleaveRow(const uint8_t* red, const uint8_t* green, const uint8_t* blue, const uint8_t* alpha, uint8_t* destination, size_t pixelCount, int channels);
 
-// Direct interleave kernels accept RGB or RGBA planes
+// direct interleave kernels accept RGB or RGBA planes
 namespace Avx2 {
 void clearTransparent(uint8_t* rgb, const uint8_t* alpha, size_t pixelCount);
 void clearTransparentSerial(uint8_t* rgb, const uint8_t* alpha, size_t pixelCount);
