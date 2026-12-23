@@ -41,7 +41,7 @@ The trick: the sum for neighbors ```a``` and ```b``` only depends on how far apa
 
 # Architecture
 
-These flowcharts show the image and video paths, threads, multi-GPU batches and the Qt benchmark.
+These diagrams show the image and video paths, threads, multi-GPU batches and the Qt benchmark.
 
 [Images](#image-workflow) · [Video](#video-workflow) · [Video threads and queues](#video-threads-and-queues) · [Multi-GPU batches](#multi-gpu-batches) · [Qt benchmark](#qt-benchmark-workflow)
 
@@ -53,6 +53,7 @@ Single images and batches use the same watermark code. CUDA and OpenCL run on th
 
 <p align="center">
   <img src="thesis_data/diagrams/image-pipeline.svg" width="100%" alt="Image workflow: single input or a batch shared across selected GPUs, image decoding, CUDA or OpenCL GPU processing or Eigen CPU processing, then image saving or detection correlations." />
+  <br><em>The image path in each build. Detection returns the correlation after the watermark step and saves no file.</em>
 </p>
 
 ## Video workflow
@@ -61,6 +62,7 @@ CUDA tries NVDEC, OpenCL tries D3D11VA and Intel QSV. If setup or the first-fram
 
 <p align="center">
   <img src="thesis_data/diagrams/video-pipeline.svg" width="100%" alt="Video workflow: NVDEC or D3D11VA and Intel QSV decoding with CPU fallback, 8-bit SDR frames, CUDA or OpenCL GPU watermarking or Eigen CPU watermarking, then CPU or NVENC, QSV or AMF encoding. Detection accepts 8-bit SDR input and ends before encoding." />
+  <br><em>The video path in each build. The GPU encoder is NVENC on NVIDIA, QSV on Intel and AMF on AMD. Frames from the CPU decoder that need an SDR conversion get it on the CPU, before the upload.</em>
 </p>
 
 ## Video threads and queues
@@ -71,6 +73,7 @@ An eight-item queue holds owned video frames and audio or subtitle packets. If i
 
 <p align="center">
   <img src="thesis_data/diagrams/video-architecture.svg" width="100%" alt="Inside each video worker: a processing thread runs the decode pump and watermark work. Owned frames and audio or subtitle packets pass through an eight-item queue to a separate encode and write thread. Each active batch GPU runs its own pipeline. Detection has no encode thread." />
+  <br><em>The two threads of a video worker. Audio and subtitle packets use the same queue as the frames and skip the encoder. How much the GPU work overlaps depends on the device, the codec and the frame copies.</em>
 </p>
 
 See [Video Encoding Pipeline](#video-encoding-pipeline) for codec, color and frame handling details.
@@ -83,6 +86,7 @@ For the final video, an idle GPU can start a second attempt. The first complete 
 
 <p align="center">
   <img src="thesis_data/diagrams/batch-architecture.svg" width="100%" alt="Multi-GPU batches: one shared file queue feeds independent GPU workers, each with its own session and buffers. Each worker loads or decodes a file, embeds or detects its watermark, then saves or encodes the result. Optional final-video acceleration keeps the first complete output and discards the other attempt." />
+  <br><em>One queue for every selected GPU. For the final video, only the first complete video is kept, the other attempt stops and its temporary file is deleted.</em>
 </p>
 
 ## Qt benchmark workflow
@@ -91,14 +95,16 @@ The Qt Benchmark tab tests embedding and detection across six bundled images, fo
 
 <p align="center">
   <img src="thesis_data/diagrams/ui-benchmark.svg" width="100%" alt="Qt benchmark workflow: prepare the selected backend and images, test 144 image, prediction-window and PSNR combinations, time embedding and detection, update the preview, and calculate the score from geometric-mean FPS." />
+  <br><em>The images are 18x18, 512x512, 480p, 720p, 1080p and 4K, p is 3, 5, 7 or 9. Stopping the run gives no score.</em>
 </p>
 
 <details>
 <summary>Regenerate the diagrams</summary>
 
-Edit [tools/generate_diagrams.py](tools/generate_diagrams.py), then run these commands from the repository root with Python 3.10 or newer. No extra packages are needed.
+Edit [tools/generate_diagrams.py](tools/generate_diagrams.py), then run these commands from the repository root with Python 3.10 or newer. The published figures use the [CMU Serif](https://ctan.org/pkg/cm-unicode) font, without it matplotlib's own Computer Modern font is used. `--check` compares the files with a new run, it needs the same font and matplotlib version. The colors and fonts of all figures are in [tools/figure_style.py](tools/figure_style.py).
 
 ```powershell
+python -m pip install -r tools/requirements.txt
 python tools/generate_diagrams.py
 python tools/generate_diagrams.py --check
 ```
@@ -353,7 +359,9 @@ python tools/benchmark.py --run --backend opencl --opencl-device-id 1 --result-n
 python tools/benchmark.py --ui-figure
 ```
 
-The A380 sweep uses 1000 loops per measurement and writes [opencl_arc_a380.csv](thesis_data/opencl_arc_a380.csv). `--no-figures` keeps CLI figures 1–4 unchanged. The UI figure command updates only 5.png from `ui_bench.csv`.
+The A380 sweep uses 1000 loops per measurement and writes [opencl_arc_a380.csv](thesis_data/opencl_arc_a380.csv). `--no-figures` keeps CLI figures 1–4 unchanged. The UI figure command updates only 5.png from `ui_bench.csv`. The figures need `matplotlib`, install it with `python -m pip install -r tools/requirements.txt`.
+
+The four figures use the same scale.
 
 p = 3            |  p = 5
 :-------------------------:|:-------------------------:

@@ -23,9 +23,7 @@ EIGEN_AVX2 = ROOT / "x64" / "EIGEN_Release" / "Watermarking-CLI.exe"
 # Windows exit code of the AVX-512 build on a CPU without AVX-512
 ILLEGAL_INSTRUCTION = 0xC000001D
 BACKEND_LABELS = {"eigen": "CPU", "cuda": "CUDA", "opencl": "OpenCL"}
-BACKEND_COLORS = {"eigen": "#071d2b", "cuda": "#00bd68", "opencl": "#0795ad"}
 RESOLUTIONS = ("480p", "720p", "1080p", "4K")
-OPERATIONS = ("embed", "detect")
 
 
 def run_cli(backend: str, command: list[str], **options) -> subprocess.CompletedProcess:
@@ -114,152 +112,85 @@ def list_gpus(executables: dict[str, Path], backends: list[str]) -> None:
             print(result.stderr, end="", file=sys.stderr, flush=True)
 
 
-def generate_figures(results: dict[str, list[dict[str, str]]]) -> None:
+def load_figure_style():
     try:
-        import matplotlib
-        import numpy as np
-        from matplotlib.ticker import FuncFormatter
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        import figure_style
     except ImportError as error:
-        raise RuntimeError("Figure generation requires matplotlib and numpy: python -m pip install matplotlib numpy") from error
+        raise RuntimeError("Figure generation requires matplotlib: python -m pip install -r tools/requirements.txt") from error
+    return figure_style
 
-    backend_order = ("eigen", "cuda", "opencl")
+
+def generate_figures(results: dict[str, list[dict[str, str]]]) -> None:
+    style = load_figure_style()
+    backends = ("cuda", "opencl", "eigen")
+    speeds = {(backend, int(row["p"]), row["resolution"], row["operation"]): float(row["fps"]) for backend in backends for row in results[backend]}
+    # the four figures are shown side by side and share one scale
+    axis_end = max(speeds.values()) * 1.16
+    width, row_height, bar = 310.0, 34.0, 0.29
+    left, plot_width, plot_height = 36.0, width - 36.0 - 8.0, row_height * len(RESOLUTIONS)
+    bottoms = {"detect": 32.0, "embed": 32.0 + plot_height + 24.0}
+    height = bottoms["embed"] + plot_height + 62.0
+
     for figure_number, p in enumerate((3, 5, 7, 9), start=1):
-        categories = [(resolution, operation) for resolution in RESOLUTIONS for operation in OPERATIONS]
-        labels = [f"{resolution} ME {'make' if operation == 'embed' else 'Corr'}" for resolution, operation in categories]
-        x_positions = np.arange(len(categories), dtype=float)
-        bar_width = 0.24
-
-        figure, axis = plt.subplots(figsize=(10.24, 7.68), dpi=100)
-        for backend_index, backend in enumerate(backend_order):
-            indexed = {
-                (row["resolution"], row["operation"]): float(row["fps"])
-                for row in results[backend]
-                if int(row["p"]) == p
-            }
-            missing = [category for category in categories if category not in indexed]
-            if missing:
-                raise ValueError(f"{backend}.csv has incomplete p={p} results: {missing}")
-            offset = (backend_index - 1) * bar_width
-            axis.bar(
-                x_positions + offset,
-                [indexed[category] for category in categories],
-                bar_width,
-                label=f"{BACKEND_LABELS[backend]} FPS",
-                color=BACKEND_COLORS[backend],
-                edgecolor="none",
-            )
-
-        axis.set_xticks(x_positions, labels, rotation=48, ha="right", rotation_mode="anchor")
-        axis.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:.0f} fps"))
-        axis.grid(axis="y", color="#c7d0d5", linewidth=0.8)
-        axis.set_axisbelow(True)
-        for spine in axis.spines.values():
-            spine.set_visible(False)
-        axis.legend(loc="upper center", bbox_to_anchor=(0.5, 1.10), ncol=3, frameon=False, fontsize=13)
-        axis.set_title(f"ME watermark throughput - window size p={p}", fontsize=14, pad=42)
-
-        metadata = []
-        for backend in backend_order:
-            first = results[backend][0]
-            metadata.append(f"{BACKEND_LABELS[backend]}: {first['device']} ({first['loops']} loops)")
-        figure.text(0.99, 0.015, "\n".join(metadata), ha="right", va="bottom", fontsize=8, color="#33434d")
-        figure.tight_layout(rect=(0.0, 0.07, 1.0, 1.0))
+        figure = style.new_figure(width, height)
+        for operation, title in (("embed", "Embedding"), ("detect", "Detection")):
+            axes = style.place_axes(figure, left, bottoms[operation], plot_width, plot_height)
+            for index, backend in enumerate(backends):
+                missing = [resolution for resolution in RESOLUTIONS if (backend, p, resolution, operation) not in speeds]
+                if missing:
+                    raise ValueError(f"{backend}.csv has no p={p} {operation} results for {', '.join(missing)}")
+                values = [speeds[backend, p, resolution, operation] for resolution in RESOLUTIONS]
+                style.bars(axes, [row + (index - 1) * (bar + 0.02) for row in range(len(RESOLUTIONS))], values, bar, style.SERIES[backend])
+            axes.set_xlim(0, axis_end)
+            axes.set_ylim(len(RESOLUTIONS) - 0.5, -0.5)
+            axes.set_yticks(range(len(RESOLUTIONS)), RESOLUTIONS)
+            style.style_bars(axes)
+            style.panel_title(axes, f"{title}, p = {p}")
+            if operation == "detect":
+                axes.set_xlabel("Frames per second (higher is faster)", fontsize=style.LABEL_SIZE, color=style.TEXT)
+            else:
+                axes.tick_params(axis="x", labelbottom=False)
+        style.legend(figure, [(f"{BACKEND_LABELS[backend]}, {results[backend][0]['device']}, {results[backend][0]['loops']} loops", style.SERIES[backend])
+                              for backend in backends], columns=1)
         output_path = BENCHMARK_DIR / f"{figure_number}.png"
-        figure.savefig(output_path, facecolor="white")
-        plt.close(figure)
+        style.save_png(figure, output_path)
         print(f"Wrote {output_path}")
 
 
 def generate_ui_figure() -> None:
-    try:
-        import matplotlib
-        import numpy as np
-        from matplotlib.ticker import FuncFormatter
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError as error:
-        raise RuntimeError("Figure generation requires matplotlib and numpy: python -m pip install matplotlib numpy") from error
-
+    style = load_figure_style()
     csv_path = BENCHMARK_DIR / "ui_bench.csv"
     if not csv_path.is_file():
         raise FileNotFoundError(f"Missing UI benchmark data: {csv_path}")
-
-    rows: list[dict[str, str | int]] = []
     with csv_path.open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
-        required_columns = {"backend", "device", "score"}
-        missing = required_columns.difference(reader.fieldnames or ())
+        missing = {"backend", "device", "score"}.difference(reader.fieldnames or ())
         if missing:
             raise ValueError(f"{csv_path} is missing columns: {', '.join(sorted(missing))}")
-        for row in reader:
-            rows.append({"backend": row["backend"], "device": row["device"], "score": int(row["score"])})
+        rows = list(reader)
 
-    backend_order = ("CPU", "OpenCL", "CUDA")
-    colors = {"CPU": BACKEND_COLORS["eigen"], "OpenCL": BACKEND_COLORS["opencl"], "CUDA": BACKEND_COLORS["cuda"]}
-
-    sorted_rows: list[dict[str, str | int]] = []
-    for b in backend_order:
-        b_rows = [r for r in rows if r["backend"] == b]
-        b_rows.sort(key=lambda r: int(r["score"]))
-        sorted_rows.extend(b_rows)
-    rows = sorted_rows
-
-    fig, axis = plt.subplots(figsize=(10.24, 7.68), dpi=100)
-
-    positions = []
-    bar_width = 0.58
-    group_gap = 0.65
-    item_gap = 0.95
-    cur_x = 0.0
-
-    for b in backend_order:
-        b_rows = [r for r in rows if r["backend"] == b]
-        for _ in b_rows:
-            positions.append(cur_x)
-            cur_x += item_gap
-        cur_x += group_gap
-
-    positions = np.array(positions)
-
-    for b in backend_order:
-        b_indices = [i for i, r in enumerate(rows) if r["backend"] == b]
-        if not b_indices:
-            continue
-        b_pos = positions[b_indices]
-        b_vals = [int(rows[i]["score"]) for i in b_indices]
-        bars = axis.bar(b_pos, b_vals, bar_width, label=f"{b} Score", color=colors[b], edgecolor="none")
-        axis.bar_label(bars, labels=[f"{v:,}" for v in b_vals], padding=5, fontsize=10, color="#1f2d3d", fontweight="bold")
-
-    bar_labels = [str(r["device"]) for r in rows]
-    axis.set_xticks(positions, bar_labels, rotation=38, ha="right", rotation_mode="anchor", fontsize=10.5)
-    axis.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{int(value):,}"))
-    axis.set_ylim(0, max(int(row["score"]) for row in rows) * 1.08)
-    axis.grid(axis="y", color="#c7d0d5", linewidth=0.8)
-    axis.set_axisbelow(True)
-    for spine in axis.spines.values():
-        spine.set_visible(False)
-
-    cpu_indices = [i for i, r in enumerate(rows) if r["backend"] == "CPU"]
-    opencl_indices = [i for i, r in enumerate(rows) if r["backend"] == "OpenCL"]
-    cuda_indices = [i for i, r in enumerate(rows) if r["backend"] == "CUDA"]
-
-    if cpu_indices and opencl_indices:
-        cpu_end = positions[cpu_indices[-1]] + (positions[opencl_indices[0]] - positions[cpu_indices[-1]]) / 2.0
-        axis.axvline(cpu_end, color="#d0d7de", linestyle="--", linewidth=1.0)
-    if opencl_indices and cuda_indices:
-        opencl_end = positions[opencl_indices[-1]] + (positions[cuda_indices[0]] - positions[opencl_indices[-1]]) / 2.0
-        axis.axvline(opencl_end, color="#d0d7de", linestyle="--", linewidth=1.0)
-
-    axis.legend(loc="upper center", bbox_to_anchor=(0.5, 1.10), ncol=3, frameon=False, fontsize=13)
-    axis.set_title("GUI Watermark Benchmark score (Higher is better)", fontsize=14, pad=42)
-
-    fig.tight_layout(rect=(0.0, 0.05, 1.0, 1.0))
+    series = {"CUDA": style.SERIES["cuda"], "OpenCL": style.SERIES["opencl"], "CPU": style.SERIES["eigen"]}
+    groups = [(backend, sorted((row for row in rows if row["backend"] == backend), key=lambda row: -int(row["score"]))) for backend in series]
+    groups = [(backend, members) for backend, members in groups if members]
+    row_height, left, bottom = 17.0, 134.0, 32.0
+    count = sum(len(members) for _, members in groups)
+    plot_width, plot_height = style.WIDTH - left - 8.0, row_height * count
+    figure = style.new_figure(style.WIDTH, bottom + plot_height + 26.0)
+    axes = style.place_axes(figure, left, bottom, plot_width, plot_height)
+    names: list[str] = []
+    for backend, members in groups:
+        if names:
+            axes.axhline(len(names) - 0.5, color=style.GRID, linewidth=0.9)
+        style.bars(axes, range(len(names), len(names) + len(members)), [int(row["score"]) for row in members], 0.62, series[backend])
+        names.extend(row["device"] for row in members)
+    axes.set_xlim(0, max(int(row["score"]) for row in rows) * 1.1)
+    axes.set_ylim(count - 0.5, -0.5)
+    axes.set_yticks(range(count), names)
+    style.style_bars(axes)
+    axes.set_xlabel("Benchmark score (higher is better)", fontsize=style.LABEL_SIZE, color=style.TEXT)
+    style.legend(figure, [(backend, series[backend]) for backend, _ in groups], columns=len(groups))
     output_path = BENCHMARK_DIR / "5.png"
-    fig.savefig(output_path, facecolor="white")
-    plt.close(fig)
+    style.save_png(figure, output_path)
     print(f"Wrote {output_path}")
 
 
