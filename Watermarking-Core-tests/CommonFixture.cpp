@@ -4693,11 +4693,12 @@ TEST_F(WatermarkTest, FramesHiddenByAnMp4EditListStayHidden) {
     });
 }
 
-// cuvid reports an RGB matrix when the stream has no color description, the output tag must come from the source
+// the VP8 decoder reports BT.601 for every file, the output tag must come from the source
 TEST_F(WatermarkTest, ColorMatrixTagFollowsTheSourceStream) {
     session.reset();
     for (const auto& [encoder, transfer, matrix] : {
              std::tuple{"mpeg2video", AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_UNSPECIFIED},
+             std::tuple{"libvpx",     AVCOL_TRC_BT709,       AVCOL_SPC_BT709      },
              std::tuple{"libvpx-vp9", AVCOL_TRC_BT709,       AVCOL_SPC_BT709      },
              std::tuple{"libx264",    AVCOL_TRC_BT709,       AVCOL_SPC_BT709      }
     }) {
@@ -5018,8 +5019,9 @@ TEST(VideoMuxTest, EmptyAudioStreamDoesNotRetainTheWholeVideo) {
         ASSERT_EQ(av_new_packet(packet.get(), 100000), 0);
         std::memset(packet->data, 0, packet->size);
         packet->stream_index = video->index;
-        packet->pts = packet->dts = i * 1000;
-        packet->duration = 1000;
+        // the header can change the time base, one packet per second must reach the interleaving limit
+        packet->pts = packet->dts = av_rescale_q(i, AVRational{1, 1}, video->time_base);
+        packet->duration = av_rescale_q(1, AVRational{1, 1}, video->time_base);
         packet->flags = AV_PKT_FLAG_KEY;
         ASSERT_GE(av_interleaved_write_frame(output.get(), packet.get()), 0);
     }
@@ -5055,6 +5057,7 @@ class RecordingVideoObserver : public VideoObserver {
     int previews = 0;
     int previewWidth = 0;
     int previewHeight = 0;
+    std::array<int, 3> previewColor{};
 
     void onProgress(const VideoProgress& progress) override {
         updates.push_back(progress);
@@ -5082,6 +5085,7 @@ class RecordingVideoObserver : public VideoObserver {
         ++previews;
         previewWidth = width;
         previewHeight = height;
+        std::copy_n(pixels, 3, previewColor.begin());
         if (cancelProcessing)
             stop.request_stop();
     }
@@ -5202,6 +5206,44 @@ TEST_F(WatermarkTest, VideoPreviewRespectsNonSquarePixels) {
         EXPECT_GT(observer.previews, 0);
         EXPECT_EQ(observer.previewWidth, wide ? 96 : 48);
         EXPECT_EQ(observer.previewHeight, wide ? 27 : 54);
+    }
+}
+
+TEST(VideoObserverTest, PreviewUsesTheColorMatrixOfTheStream) {
+    for (const auto& [matrix, red, green, blue] : {
+             std::tuple{AVCOL_SPC_BT709,     188, 113, 130},
+             std::tuple{AVCOL_SPC_SMPTE170M, 181, 104, 130}
+    }) {
+        VideoSession session;
+        RecordingVideoObserver observer;
+        observer.preview = true;
+        session.settings.observer = &observer;
+        session.inputFormatCtx.reset(avformat_alloc_context());
+        ASSERT_TRUE(session.inputFormatCtx);
+        AVStream* stream = avformat_new_stream(session.inputFormatCtx.get(), nullptr);
+        ASSERT_NE(stream, nullptr);
+        stream->codecpar->color_space = matrix;
+        session.videoStream = stream;
+        session.inputDecoderCtx.reset(avcodec_alloc_context3(nullptr));
+        ASSERT_TRUE(session.inputDecoderCtx);
+        session.inputDecoderCtx->colorspace = AVCOL_SPC_BT470BG;
+        video_utils::AVFramePtr frame(av_frame_alloc());
+        ASSERT_TRUE(frame);
+        frame->format = AV_PIX_FMT_YUV420P;
+        frame->width = 64;
+        frame->height = 36;
+        ASSERT_EQ(av_frame_get_buffer(frame.get(), 0), 0);
+        for (const auto& [plane, value] : {
+                 std::pair{0, 128},
+                 std::pair{1, 128},
+                 std::pair{2, 160}
+        })
+            std::memset(frame->data[plane], value, static_cast<size_t>(frame->linesize[plane]) * (plane == 0 ? 36 : 18));
+        video_utils::previewVideoFrame(&session, frame.get(), false);
+        ASSERT_EQ(observer.previews, 1);
+        EXPECT_NEAR(observer.previewColor[0], red, 2);
+        EXPECT_NEAR(observer.previewColor[1], green, 2);
+        EXPECT_NEAR(observer.previewColor[2], blue, 2);
     }
 }
 

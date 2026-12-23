@@ -385,8 +385,10 @@ void renderPreview(VideoSession* s, const AVFrame* original, const bool encoded,
     params.yOffset = full ? 0.0f : 16.0f;
     params.yScale = full ? 1.0f : 255.0f / 219.0f;
     params.uvScale = full ? 1.0f : 255.0f / 224.0f;
-    const float kr = colors->colorspace == AVCOL_SPC_BT2020_NCL ? .2627f : colors->colorspace == AVCOL_SPC_BT709 ? .2126f : .299f;
-    const float kb = colors->colorspace == AVCOL_SPC_BT2020_NCL ? .0593f : colors->colorspace == AVCOL_SPC_BT709 ? .0722f : .114f;
+    // the stream has the real tag
+    const AVColorSpace space = encoded ? colors->colorspace : s->videoStream->codecpar->color_space;
+    const float kr = space == AVCOL_SPC_BT2020_NCL ? .2627f : space == AVCOL_SPC_BT709 ? .2126f : .299f;
+    const float kb = space == AVCOL_SPC_BT2020_NCL ? .0593f : space == AVCOL_SPC_BT709 ? .0722f : .114f;
     params.redV = 2 * (1 - kr);
     params.blueU = 2 * (1 - kb);
     params.greenU = -kb * params.blueU / (1 - kr - kb);
@@ -395,7 +397,7 @@ void renderPreview(VideoSession* s, const AVFrame* original, const bool encoded,
         preview.scaler = sws_getCachedContext(preview.scaler, frame->width, frame->height, format, params.outWidth, params.outHeight, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
         if (!preview.scaler)
             throw std::runtime_error("Could not create preview converter");
-        const int matrix = colors->colorspace == AVCOL_SPC_BT709 ? SWS_CS_ITU709 : colors->colorspace == AVCOL_SPC_BT2020_NCL ? SWS_CS_BT2020 : SWS_CS_ITU601;
+        const int matrix = space == AVCOL_SPC_BT709 ? SWS_CS_ITU709 : space == AVCOL_SPC_BT2020_NCL ? SWS_CS_BT2020 : SWS_CS_ITU601;
         const int* coefficients = sws_getCoefficients(matrix);
         checkAv(sws_setColorspaceDetails(preview.scaler, coefficients, full, coefficients, 1, 0, 1 << 16, 1 << 16), "Preview color conversion");
         uint8_t* planes[]{preview.host->get(), nullptr, nullptr, nullptr};

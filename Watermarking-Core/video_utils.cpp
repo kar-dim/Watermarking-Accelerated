@@ -195,7 +195,7 @@ struct ColorMetadata {
     AVColorSpace matrix = AVCOL_SPC_UNSPECIFIED;
 };
 
-// frames are encoded as YUV, and cuvid reports 0 (RGB) for streams without a matrix
+// frames are encoded as YUV, RGB sources must not pass on their matrix
 AVColorSpace usableColorSpace(const AVColorSpace space) { return space == AVCOL_SPC_RESERVED || space == AVCOL_SPC_RGB ? AVCOL_SPC_UNSPECIFIED : space; }
 
 std::optional<std::pair<float, float>> colorMatrixWeights(const AVColorSpace space) {
