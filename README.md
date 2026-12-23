@@ -47,6 +47,8 @@ These flowcharts show the image and video paths, threads, multi-GPU batches and 
 
 ## Image workflow
 
+**Image formats:** Grayscale/RGB 8-bit JPEG, PNG, BMP, TIFF and WebP.
+
 Single images and batches use the same watermark code. CUDA and OpenCL run on the GPU, Eigen runs on the CPU. GPU batches share whole images between selected devices, with background loading and saving. Embedding saves an image, detection returns a correlation value.
 
 <p align="center">
@@ -243,6 +245,7 @@ ffmpeg -y -f rawvideo
 - **Bit depth:** 8-bit and 10-bit input is supported, frames are processed at 8 bits. Requesting 10-bit output adds no extra precision.
 - **Chroma:** SDR keeps 4:2:0, 4:2:2 or 4:4:4 when the encoder supports it, otherwise conversion to 4:2:0 is reported. HDR and grayscale output use 4:2:0.
 - **HDR:** Mobius tone mapping converts HDR to BT.709 SDR. CUDA/OpenCL handle limited-range BT.2020 PQ, 4:2:0, 10-bit HDR on the GPU, other HDR uses CPU filters.
+- **Interlaced video:** Frames flagged as interlaced are deinterlaced before the watermark is added or detected, and the output is progressive with the same frame rate.
 - **Dimensions:** Must match the output chroma layout, 4:2:0 requires even width and height.
 - **Detection:** Accepts only 8-bit SDR, with any chroma layout, and reads only luma (Y).
 

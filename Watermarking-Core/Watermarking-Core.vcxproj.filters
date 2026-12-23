@@ -22,12 +22,18 @@
     <ClCompile Include="utils.cpp">
       <Filter>Source Files\util</Filter>
     </ClCompile>
+    <ClCompile Include="ImageDecoders.cpp">
+      <Filter>Source Files\util</Filter>
+    </ClCompile>
     <ClCompile Include="ImagePixels.cpp">
       <Filter>Source Files\util</Filter>
     </ClCompile>
     <ClCompile Include="ImagePixelsAvx512.cpp">
       <Filter>Source Files\util</Filter>
     </ClCompile>
+    <ClInclude Include="ImageDecoders.hpp">
+      <Filter>Header Files\util</Filter>
+    </ClInclude>
     <ClInclude Include="ImagePixels.hpp">
       <Filter>Header Files\util</Filter>
     </ClInclude>
@@ -108,6 +114,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="AuxiliaryMux.cpp">
+      <Filter>Source Files\util</Filter>
+    </ClCompile>
+    <ClCompile Include="Deinterlace.cpp">
       <Filter>Source Files\util</Filter>
     </ClCompile>
     <ClCompile Include="EncodeOptions.cpp">
@@ -266,6 +275,9 @@
       <Filter>Header Files\util</Filter>
     </ClInclude>
     <ClInclude Include="AvUtil.hpp">
+      <Filter>Header Files\util</Filter>
+    </ClInclude>
+    <ClInclude Include="Deinterlace.hpp">
       <Filter>Header Files\util</Filter>
     </ClInclude>
     <ClInclude Include="EncodeOptions.hpp">

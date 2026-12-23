@@ -256,7 +256,7 @@ void reportProgress(VideoSession* s, const VideoState state, const bool force, c
         const auto* stream = s->videoStream;
         const auto* descriptor = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(stream->codecpar->format));
         progress.source = std::format("{} x {}  |  {}  |  {}{}", stream->codecpar->width, stream->codecpar->height, avcodec_get_name(stream->codecpar->codec_id),
-            descriptor ? descriptor->name : "unknown format", isHDR(s->inputDecoderCtx.get()) ? " HDR" : " SDR");
+            descriptor ? descriptor->name : "unknown format", isHDR(s) ? " HDR" : " SDR");
         if (descriptor)
             progress.source += std::format("  |  {}-bit", descriptor->comp[0].depth);
         const auto* transform = av_packet_side_data_get(stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);

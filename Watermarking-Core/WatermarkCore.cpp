@@ -557,9 +557,11 @@ void updateSessionParams(ImageSession* s, const int p, const float psnr) {
     if (s->p == p && s->psnr == psnr)
         return;
     // construct before commit, failure leaves old engine usable
-    if (s->watermarkObj && s->p != p)
+    if (s->watermarkObj && s->p != p) {
         s->watermarkObj = createWatermarkObject(s->currentRows, s->currentCols, s->watermarkPassword, p, psnr);
-    else if (s->watermarkObj)
+        // the new engine has not embedded anything yet
+        s->outputReady = false;
+    } else if (s->watermarkObj)
         s->watermarkObj->updatePsnr(psnr);
     s->p = p;
     s->psnr = psnr;
@@ -996,7 +998,7 @@ int detectVideo(VideoSession* s) {
         CUDA_CHECK(cudaSetDevice(s->deviceIndex));
 #endif
         checkCancelled(s);
-        video_utils::checkMediaError(is10bit(s->inputDecoderCtx.get(), s->videoStream, s->decodedFormat) || s->isHdr || isHDR(s->inputDecoderCtx.get()),
+        video_utils::checkMediaError(is10bit(s->inputDecoderCtx.get(), s->videoStream, s->decodedFormat) || isHDR(s),
             "Video watermark detection supports only 8-bit SDR input. High-bit-depth and HDR detection are not supported.");
         reportProgress(s, VideoState::Processing);
         const int frames = videoDispatcher(s, VideoMode::DETECT, initFilterGraph(s));

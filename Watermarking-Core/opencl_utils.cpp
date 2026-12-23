@@ -327,7 +327,7 @@ std::size_t reductionScratchBytes(const cl::Program& program, const char* kernel
 
 namespace {
 
-enum class UtilityKernel : size_t { Orient = 0, U8ToFloatGray, ColMajorToRowMajor, ColMajorToInterleaved, PitchedToFloat, Count };
+enum class UtilityKernel : size_t { Orient = 0, U8ToFloatGray, ColMajorToRowMajor, ColMajorToInterleaved, PitchedToFloat, DeinterlacePlane, Count };
 
 cl::Kernel& cachedUtilityKernel(const UtilityKernel id, const char* name) {
     struct Cache {
@@ -391,5 +391,13 @@ void launchPitchedToFloat(const cl::Buffer& src, const cl::Buffer& dst, const in
     cl::Kernel& kernel = cachedUtilityKernel(UtilityKernel::PitchedToFloat, "pitched_to_float");
     setArgs(kernel, src, dst, width, height, pitch);
     queue.enqueueNDRangeKernel(kernel, cl::NullRange, cl::NDRange(roundUp(width, tileSize), roundUp(height, tileSize) / rowsPerItem), cl::NDRange(tileSize, tileSize / rowsPerItem));
+}
+
+void launchDeinterlacePlane(const cl::Buffer& src, const cl::Buffer& dst, const size_t offset, const int width, const int height, const int rebuiltParity, cl::CommandQueue& queue) {
+    constexpr int groupWidth = 32;
+    constexpr int groupHeight = 8;
+    cl::Kernel& kernel = cachedUtilityKernel(UtilityKernel::DeinterlacePlane, "deinterlace_plane");
+    setArgs(kernel, src, dst, static_cast<int>(offset), width, height, rebuiltParity);
+    queue.enqueueNDRangeKernel(kernel, cl::NullRange, cl::NDRange(roundUp(width, groupWidth), roundUp(height, groupHeight)), cl::NDRange(groupWidth, groupHeight));
 }
 } // namespace cl_utils

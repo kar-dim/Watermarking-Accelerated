@@ -133,6 +133,9 @@ void launchColMajorToInterleavedU8(const cl::Buffer& src, const cl::Buffer& dst,
 // coalesced tiled transpose: row-major uchar (with pitch) -> column-major float on GPU (port of CUDA pitchedToFloat kernel)
 void launchPitchedToFloat(const cl::Buffer& src, const cl::Buffer& dst, const int width, const int height, const int pitch, cl::CommandQueue& queue);
 
+// deinterlaces one packed 8-bit plane that starts at "offset" of both buffers, rows with "rebuiltParity" belong to the second field
+void launchDeinterlacePlane(const cl::Buffer& src, const cl::Buffer& dst, size_t offset, int width, int height, int rebuiltParity, cl::CommandQueue& queue);
+
 // helper method to calculate the number of local groups needed for a specific number of elements and local size, with a maximum of 2560 blocks (used for grid-stride kernels only)
 inline int calculateLocalGroupsNumber(const int N, const int localSize) { return std::min((N + localSize - 1) / localSize, 2560); }
 

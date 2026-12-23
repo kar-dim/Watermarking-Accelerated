@@ -1,0 +1,426 @@
+#include "CheckedSize.hpp"
+#include "cimg_init.h"
+#include "common_utils.hpp"
+#include "ImageDecoders.hpp"
+#include "TinyEXIF.h"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <istream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <tiffio.h>
+#include <zlib.h>
+
+/*!
+ *  \brief  BMP, TIFF and EXIF orientation readers
+ *  \author Dimitris Karatzas
+ */
+
+using CommonUtils::checkError;
+using std::string;
+
+namespace {
+uint16_t le16(const uint8_t* bytes) { return static_cast<uint16_t>(bytes[0] | (bytes[1] << 8)); }
+uint32_t le32(const uint8_t* bytes) { return le16(bytes) | (static_cast<uint32_t>(le16(bytes + 2)) << 16); }
+uint32_t be32(const uint8_t* bytes) { return (static_cast<uint32_t>(bytes[0]) << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]; }
+
+bool readBytes(std::istream& file, uint8_t* destination, const size_t size) { return static_cast<bool>(file.read(reinterpret_cast<char*>(destination), static_cast<std::streamsize>(size))); }
+
+// "index" of a row of packed 1, 2, 4 or 8-bit samples
+int packedSample(const uint8_t* row, const size_t index, const int bits) {
+    const size_t position = index * bits;
+    return (row[position >> 3] >> (8 - bits - static_cast<int>(position & 7))) & ((1 << bits) - 1);
+}
+
+struct BitField {
+    uint32_t mask = 0;
+    int shift = 0;
+    uint32_t highest = 0;
+
+    explicit BitField(const uint32_t mask = 0) : mask(mask), shift(mask ? std::countr_zero(mask) : 0), highest(mask >> shift) {}
+    uint8_t value(const uint32_t pixel) const { return highest ? static_cast<uint8_t>(((static_cast<uint64_t>((pixel & mask) >> shift) * 255) + (highest / 2)) / highest) : uint8_t{0}; }
+};
+
+// orientation of a TIFF structure, with or without the "Exif" marker of JPEG files
+int exifOrientation(std::vector<uint8_t> segment) {
+    constexpr uint8_t marker[6] = {'E', 'x', 'i', 'f', 0, 0};
+    if (segment.size() < sizeof(marker) || std::memcmp(segment.data(), marker, sizeof(marker)) != 0)
+        segment.insert(segment.begin(), std::begin(marker), std::end(marker));
+    TinyEXIF::EXIFInfo exif;
+    exif.parseFromEXIFSegment(segment.data(), static_cast<unsigned>(segment.size()));
+    return exif.Orientation >= 1 && exif.Orientation <= 8 ? exif.Orientation : 1;
+}
+
+// real EXIF data is far smaller
+constexpr uint32_t maxExifBytes = 1u << 24;
+
+template <typename ReadHeader>
+int chunkOrientation(std::istream& file, const char* wanted, const uint32_t trailer, const ReadHeader& readHeader) {
+    char name[4]{};
+    while (const std::optional<uint32_t> size = readHeader(name)) {
+        if (std::memcmp(name, wanted, 4) == 0) {
+            std::vector<uint8_t> segment(std::min(*size, maxExifBytes));
+            return *size <= maxExifBytes && readBytes(file, segment.data(), segment.size()) ? exifOrientation(std::move(segment)) : 1;
+        }
+        file.seekg(static_cast<std::streamoff>(*size) + trailer, std::ios::cur);
+    }
+    return 1;
+}
+
+struct TiffCloser {
+    void operator()(TIFF* tiff) const { TIFFClose(tiff); }
+};
+using TiffPtr = std::unique_ptr<TIFF, TiffCloser>;
+
+int keepFirstTiffError(TIFF*, void* message, const char*, const char* format, va_list arguments) {
+    auto& text = *static_cast<string*>(message);
+    if (text.empty()) {
+        char buffer[512];
+        std::vsnprintf(buffer, sizeof(buffer), format, arguments);
+        text = buffer;
+    }
+    return 1;
+}
+int ignoreTiffWarning(TIFF*, void*, const char*, const char*, va_list) { return 1; }
+
+// libtiff errors go to "message" instead of stderr
+TiffPtr openTiff(const string& imageFile, string& message) {
+    const std::unique_ptr<TIFFOpenOptions, decltype(&TIFFOpenOptionsFree)> options(TIFFOpenOptionsAlloc(), TIFFOpenOptionsFree);
+    checkError(!options, "Unable to initialize the TIFF decoder");
+    TIFFOpenOptionsSetErrorHandlerExtR(options.get(), keepFirstTiffError, &message);
+    TIFFOpenOptionsSetWarningHandlerExtR(options.get(), ignoreTiffWarning, nullptr);
+    return TiffPtr(TIFFOpenExt(imageFile.c_str(), "r", options.get()));
+}
+
+bool isDeflate(const uint16_t compression) { return compression == COMPRESSION_DEFLATE || compression == COMPRESSION_ADOBE_DEFLATE; }
+
+struct TiffLayout {
+    bool tiled = false;
+    // the bundled libtiff has no zlib, its Deflate data is inflated here
+    bool inflate = false;
+    bool differences = false;
+    // per pixel, always 1 for separate planes
+    int samples = 1;
+    uint32_t width = 0;
+    uint32_t rows = 0;
+    size_t rowBytes = 0;
+};
+
+// libtiff hides this tag when it was built without the codec
+uint64_t tiffPredictor(TIFF* tiff) {
+    const bool bigTiff = TIFFIsBigTIFF(tiff) != 0;
+    const bool bigEndian = TIFFIsBigEndian(tiff) != 0;
+    const auto read = [tiff](uint8_t* destination, const tmsize_t size) { return TIFFGetReadProc(tiff)(TIFFClientdata(tiff), destination, size) == size; };
+    const auto number = [bigEndian](const uint8_t* bytes, const int size) {
+        uint64_t value = 0;
+        for (int i = 0; i < size; ++i)
+            value = (value << 8) | bytes[bigEndian ? i : size - 1 - i];
+        return value;
+    };
+    uint8_t buffer[20];
+    const int countBytes = bigTiff ? 8 : 2;
+    TIFFGetSeekProc(tiff)(TIFFClientdata(tiff), TIFFCurrentDirOffset(tiff), SEEK_SET);
+    if (!read(buffer, countBytes))
+        return PREDICTOR_NONE;
+    for (uint64_t entries = number(buffer, countBytes); entries > 0 && read(buffer, bigTiff ? 20 : 12); --entries)
+        if (number(buffer, 2) == TIFFTAG_PREDICTOR)
+            return number(buffer + (bigTiff ? 12 : 8), 2);
+    return PREDICTOR_NONE;
+}
+
+bool readTiffChunk(TIFF* tiff, const TiffLayout& layout, const uint32_t index, const uint32_t rows, std::vector<uint8_t>& raw, std::vector<uint8_t>& decoded) {
+    const size_t wanted = layout.rowBytes * rows;
+    if (!layout.inflate) {
+        const auto read = layout.tiled ? TIFFReadEncodedTile : TIFFReadEncodedStrip;
+        return read(tiff, index, decoded.data(), static_cast<tmsize_t>(wanted)) == static_cast<tmsize_t>(wanted);
+    }
+    const uint64_t rawBytes = TIFFGetStrileByteCount(tiff, index);
+    if (rawBytes == 0 || rawBytes > TIFFGetSizeProc(tiff)(TIFFClientdata(tiff)))
+        return false;
+    raw.resize(static_cast<size_t>(rawBytes));
+    const auto read = layout.tiled ? TIFFReadRawTile : TIFFReadRawStrip;
+    if (read(tiff, index, raw.data(), static_cast<tmsize_t>(raw.size())) != static_cast<tmsize_t>(raw.size()))
+        return false;
+    uLongf size = static_cast<uLongf>(wanted);
+    const int status = uncompress(decoded.data(), &size, raw.data(), static_cast<uLong>(raw.size()));
+    if ((status != Z_OK && status != Z_BUF_ERROR) || size != wanted)
+        return false;
+    if (layout.differences)
+        for (uint32_t y = 0; y < rows; ++y) {
+            uint8_t* const row = decoded.data() + (y * layout.rowBytes);
+            for (size_t i = layout.samples; i < layout.rowBytes; ++i)
+                row[i] = static_cast<uint8_t>(row[i] + row[i - layout.samples]);
+        }
+    return true;
+}
+
+// 8-bit output of every sample value, three maps for a palette
+std::array<std::array<uint8_t, 256>, 3> tiffSampleMaps(TIFF* tiff, const uint16_t photometric, const int bits, const string& imageFile) {
+    std::array<std::array<uint8_t, 256>, 3> maps{};
+    const int highest = (1 << bits) - 1;
+    if (photometric != PHOTOMETRIC_PALETTE) {
+        for (int value = 0; value <= highest; ++value)
+            maps[0][value] = static_cast<uint8_t>((photometric == PHOTOMETRIC_MINISWHITE ? highest - value : value) * 255 / highest);
+        maps[1] = maps[2] = maps[0];
+        return maps;
+    }
+    uint16_t* colors[3]{};
+    checkError(TIFFGetField(tiff, TIFFTAG_COLORMAP, &colors[0], &colors[1], &colors[2]) != 1, "Invalid TIFF image, its palette is missing: " + imageFile);
+    // some old writers stored 8-bit values
+    const bool wide =
+        std::any_of(std::begin(colors), std::end(colors), [highest](const uint16_t* color) { return std::any_of(color, color + highest + 1, [](const uint16_t entry) { return entry > 255; }); });
+    for (int channel = 0; channel < 3; ++channel)
+        for (int value = 0; value <= highest; ++value)
+            maps[channel][value] = static_cast<uint8_t>(wide ? colors[channel][value] >> 8 : colors[channel][value]);
+    return maps;
+}
+} // namespace
+
+Gray8BufferIO ImageDecoders::loadBmp(const string& imageFile) {
+    std::ifstream file(imageFile, std::ios::binary);
+    const string invalid = "Invalid BMP image: " + imageFile;
+    uint8_t header[54]{};
+    checkError(!readBytes(file, header, 26), invalid);
+    const uint32_t pixelOffset = le32(header + 10);
+    const uint32_t infoBytes = le32(header + 14);
+    // the 12 byte OS/2 header has 16-bit dimensions and 3 byte palette entries
+    const bool os2 = infoBytes == 12;
+    checkError(!os2 && (infoBytes < 40 || !readBytes(file, header + 26, 28)), invalid);
+    const int64_t width = os2 ? le16(header + 18) : static_cast<int32_t>(le32(header + 18));
+    const int64_t signedHeight = os2 ? le16(header + 20) : static_cast<int32_t>(le32(header + 22));
+    const bool topDown = signedHeight < 0;
+    const int64_t height = topDown ? -signedHeight : signedHeight;
+    const int bits = le16(header + (os2 ? 24 : 28));
+    const uint32_t compression = os2 ? 0 : le32(header + 30);
+    const bool masked = compression == 3 || compression == 6;
+    checkError(compression != 0 && !masked, "Unsupported compressed BMP image, save it uncompressed: " + imageFile);
+    checkError((bits != 1 && bits != 4 && bits != 8 && bits != 16 && bits != 24 && bits != 32) || (masked && bits != 16 && bits != 32), invalid);
+    checkError(width <= 0 || height <= 0 || height > std::numeric_limits<int32_t>::max(), invalid);
+    InternalUtils::checkImageDimensions(static_cast<unsigned int>(height), static_cast<unsigned int>(width));
+
+    std::array<std::array<uint8_t, 4>, 256> palette{};
+    std::array<BitField, 3> fields{BitField(bits == 16 ? 0x7C00 : 0xFF0000), BitField(bits == 16 ? 0x3E0 : 0xFF00), BitField(bits == 16 ? 0x1F : 0xFF)};
+    if (masked) {
+        // newer headers keep the masks at the same position
+        uint8_t masks[12];
+        checkError(!readBytes(file, masks, sizeof(masks)), invalid);
+        for (int channel = 0; channel < 3; ++channel)
+            fields[channel] = BitField(le32(masks + (4 * channel)));
+    } else if (bits <= 8) {
+        const uint32_t entryBytes = os2 ? 3 : 4;
+        const uint32_t paletteOffset = 14 + infoBytes;
+        const uint32_t declared = os2 ? 0 : le32(header + 46);
+        const uint32_t stored = pixelOffset > paletteOffset ? (pixelOffset - paletteOffset) / entryBytes : 0;
+        // colors after a short palette stay black
+        const uint32_t entries = std::min({declared ? declared : 1u << bits, 1u << bits, stored});
+        file.seekg(paletteOffset);
+        for (uint32_t entry = 0; entry < entries; ++entry)
+            checkError(!readBytes(file, palette[entry].data(), entryBytes), invalid);
+    }
+
+    const size_t rowBytes = ((static_cast<size_t>(width) * bits + 31) / 32) * 4;
+    std::vector<uint8_t> row(rowBytes);
+    Gray8BufferIO image(static_cast<unsigned int>(width), static_cast<unsigned int>(height), 1, 3);
+    file.seekg(pixelOffset);
+    for (int64_t line = 0; line < height; ++line) {
+        checkError(!readBytes(file, row.data(), rowBytes), "The BMP image is incomplete: " + imageFile);
+        const unsigned int y = static_cast<unsigned int>(topDown ? line : height - 1 - line);
+        uint8_t* const red = image.data(0, y, 0, 0);
+        uint8_t* const green = image.data(0, y, 0, 1);
+        uint8_t* const blue = image.data(0, y, 0, 2);
+        if (bits <= 8) {
+            for (int64_t x = 0; x < width; ++x) {
+                const auto& color = palette[packedSample(row.data(), static_cast<size_t>(x), bits)];
+                red[x] = color[2];
+                green[x] = color[1];
+                blue[x] = color[0];
+            }
+        } else if (bits == 24 || (bits == 32 && !masked)) {
+            const int step = bits / 8;
+            for (int64_t x = 0; x < width; ++x) {
+                const uint8_t* const pixel = row.data() + (x * step);
+                red[x] = pixel[2];
+                green[x] = pixel[1];
+                blue[x] = pixel[0];
+            }
+        } else {
+            for (int64_t x = 0; x < width; ++x) {
+                const uint32_t pixel = bits == 16 ? le16(row.data() + (2 * x)) : le32(row.data() + (4 * x));
+                red[x] = fields[0].value(pixel);
+                green[x] = fields[1].value(pixel);
+                blue[x] = fields[2].value(pixel);
+            }
+        }
+    }
+    return image;
+}
+
+Gray8BufferIO ImageDecoders::loadTiff(const string& imageFile, int& orientation) {
+    string message;
+    const TiffPtr tiff = openTiff(imageFile, message);
+    const auto fail = [&](const string& reason) { throw std::runtime_error(reason + (message.empty() ? "" : " (" + message + ")") + ": " + imageFile); };
+    if (!tiff)
+        fail("Invalid TIFF image");
+    uint32_t width = 0, height = 0;
+    uint16_t bits = 1, samplesPerPixel = 1, photometric = PHOTOMETRIC_MINISBLACK, planar = PLANARCONFIG_CONTIG, compression = COMPRESSION_NONE, storedOrientation = ORIENTATION_TOPLEFT;
+    TIFFGetField(tiff.get(), TIFFTAG_IMAGEWIDTH, &width);
+    TIFFGetField(tiff.get(), TIFFTAG_IMAGELENGTH, &height);
+    TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_BITSPERSAMPLE, &bits);
+    TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_SAMPLESPERPIXEL, &samplesPerPixel);
+    TIFFGetField(tiff.get(), TIFFTAG_PHOTOMETRIC, &photometric);
+    TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_PLANARCONFIG, &planar);
+    TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_COMPRESSION, &compression);
+    TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_ORIENTATION, &storedOrientation);
+    orientation = storedOrientation >= 1 && storedOrientation <= 8 ? storedOrientation : 1;
+    checkError(bits > 8, "Unsupported image: " + std::to_string(bits) + " bits per sample, only 8-bit images are supported");
+    InternalUtils::checkImageDimensions(height, width);
+    InternalUtils::checkedElements(static_cast<int>(height), static_cast<int>(width), std::max<int>(samplesPerPixel, 1));
+
+    TiffLayout layout;
+    layout.inflate = !TIFFIsCODECConfigured(compression);
+    if (layout.inflate && !isDeflate(compression)) {
+        const TIFFCodec* codec = TIFFFindCODEC(compression);
+        throw std::runtime_error("Unsupported TIFF compression " + (codec ? string(codec->name) : std::to_string(compression)) + ", save the image without compression or with LZW: " + imageFile);
+    }
+    // libtiff already complained about the missing codec
+    if (layout.inflate)
+        message.clear();
+    const bool palette = photometric == PHOTOMETRIC_PALETTE;
+    const bool directSamples = (photometric <= PHOTOMETRIC_RGB || (palette && samplesPerPixel == 1)) && std::has_single_bit(bits);
+    if (!directSamples) {
+        // CMYK, YCbCr and Lab need the color conversion of libtiff
+        checkError(layout.inflate, "Unsupported TIFF image, Deflate compression is supported only for grayscale, RGB and palette colors: " + imageFile);
+        char reason[1024]{};
+        if (!TIFFRGBAImageOK(tiff.get(), reason))
+            fail("Unsupported TIFF color layout, " + string(reason));
+        // the caller applies the orientation
+        TIFFSetField(tiff.get(), TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
+        std::vector<uint32_t> raster(static_cast<size_t>(width) * height);
+        if (!TIFFReadRGBAImageOriented(tiff.get(), width, height, raster.data(), ORIENTATION_TOPLEFT, 1))
+            fail("The TIFF image is damaged");
+        Gray8BufferIO image(width, height, 1, 3);
+        uint8_t* const channels[3]{image.data(0, 0, 0, 0), image.data(0, 0, 0, 1), image.data(0, 0, 0, 2)};
+        for (size_t i = 0; i < raster.size(); ++i) {
+            channels[0][i] = static_cast<uint8_t>(TIFFGetR(raster[i]));
+            channels[1][i] = static_cast<uint8_t>(TIFFGetG(raster[i]));
+            channels[2][i] = static_cast<uint8_t>(TIFFGetB(raster[i]));
+        }
+        return image;
+    }
+
+    const bool separate = planar == PLANARCONFIG_SEPARATE;
+    layout.tiled = TIFFIsTiled(tiff.get()) != 0;
+    layout.samples = separate ? 1 : samplesPerPixel;
+    layout.width = width;
+    if (layout.tiled) {
+        TIFFGetField(tiff.get(), TIFFTAG_TILEWIDTH, &layout.width);
+        TIFFGetField(tiff.get(), TIFFTAG_TILELENGTH, &layout.rows);
+    } else {
+        TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_ROWSPERSTRIP, &layout.rows);
+        layout.rows = std::min(layout.rows, height);
+    }
+    InternalUtils::checkImageDimensions(layout.rows, layout.width);
+    InternalUtils::checkedElements(static_cast<int>(layout.rows), static_cast<int>(layout.width), layout.samples);
+    layout.rowBytes = ((static_cast<size_t>(layout.width) * layout.samples * bits) + 7) / 8;
+    if (layout.inflate) {
+        const uint64_t predictor = tiffPredictor(tiff.get());
+        layout.differences = predictor == PREDICTOR_HORIZONTAL;
+        if (predictor > PREDICTOR_HORIZONTAL || (layout.differences && bits != 8))
+            fail("Unsupported TIFF predictor");
+    }
+
+    const auto maps = tiffSampleMaps(tiff.get(), photometric, bits, imageFile);
+    const bool mapped = palette || bits < 8 || photometric == PHOTOMETRIC_MINISWHITE;
+    Gray8BufferIO image(width, height, 1, palette ? 3 : samplesPerPixel);
+    std::vector<uint8_t> raw;
+    std::vector<uint8_t> decoded(layout.rowBytes * layout.rows);
+    for (int plane = 0; plane < (separate ? samplesPerPixel : 1); ++plane)
+        for (uint32_t top = 0; top < height; top += layout.rows)
+            for (uint32_t left = 0; left < width; left += layout.width) {
+                const uint32_t rows = std::min(layout.rows, height - top);
+                const uint32_t index = layout.tiled ? TIFFComputeTile(tiff.get(), left, top, 0, static_cast<uint16_t>(plane)) : TIFFComputeStrip(tiff.get(), top, static_cast<uint16_t>(plane));
+                if (!readTiffChunk(tiff.get(), layout, index, layout.tiled ? layout.rows : rows, raw, decoded))
+                    fail("The TIFF image is damaged");
+                const uint32_t columns = std::min(layout.width, width - left);
+                for (uint32_t y = 0; y < rows; ++y) {
+                    const uint8_t* const source = decoded.data() + (y * layout.rowBytes);
+                    for (int sample = 0; sample < (palette ? 3 : layout.samples); ++sample) {
+                        uint8_t* const output = image.data(left, top + y, 0, static_cast<unsigned int>(plane + sample));
+                        const auto& map = maps[palette ? sample : 0];
+                        const size_t first = palette ? 0 : sample;
+                        if (mapped)
+                            for (uint32_t x = 0; x < columns; ++x)
+                                output[x] = map[packedSample(source, (static_cast<size_t>(x) * layout.samples) + first, bits)];
+                        else
+                            for (uint32_t x = 0; x < columns; ++x)
+                                output[x] = source[(static_cast<size_t>(x) * layout.samples) + first];
+                    }
+                }
+            }
+    return image;
+}
+
+int ImageDecoders::pngOrientation(std::istream& file) {
+    file.clear();
+    file.seekg(8);
+    return chunkOrientation(file, "eXIf", 4, [&file](char* name) -> std::optional<uint32_t> {
+        uint8_t header[8];
+        if (!readBytes(file, header, sizeof(header)))
+            return std::nullopt;
+        std::memcpy(name, header + 4, 4);
+        return be32(header);
+    });
+}
+
+int ImageDecoders::webpOrientation(std::istream& file) {
+    file.clear();
+    file.seekg(12);
+    // chunks start at even positions
+    return chunkOrientation(file, "EXIF", 0, [&file](char* name) -> std::optional<uint32_t> {
+        uint8_t header[8];
+        if (!readBytes(file, header, sizeof(header)))
+            return std::nullopt;
+        std::memcpy(name, header, 4);
+        const uint32_t size = le32(header + 4);
+        return size + (size & 1);
+    });
+}
+
+bool ImageDecoders::jpegStoresRgb(const uint8_t* jpeg, const size_t size) {
+    int adobeTransform = -1;
+    for (size_t position = 2; position + 4 <= size && jpeg[position] == 0xFF;) {
+        const uint8_t marker = jpeg[position + 1];
+        if (marker == 0xFF) {
+            ++position;
+            continue;
+        }
+        const size_t length = (static_cast<size_t>(jpeg[position + 2]) << 8) | jpeg[position + 3];
+        const uint8_t* const segment = jpeg + position + 4;
+        if (length < 2 || position + 2 + length > size)
+            return false;
+        if (marker == 0xE0 && length >= 7 && std::memcmp(segment, "JFIF", 5) == 0)
+            return false;
+        if (marker == 0xEE && length >= 14 && std::memcmp(segment, "Adobe", 5) == 0)
+            adobeTransform = segment[11];
+        const bool frameHeader = marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
+        if (frameHeader) {
+            if (length < 17 || segment[5] != 3)
+                return false;
+            if (adobeTransform >= 0)
+                return adobeTransform == 0;
+            return segment[6] == 'R' && segment[9] == 'G' && segment[12] == 'B';
+        }
+        position += 2 + length;
+    }
+    return false;
+}

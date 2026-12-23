@@ -3,6 +3,7 @@
 #include "buffer.hpp"
 #include "common_utils.hpp"
 #include "CorrelationFormat.hpp"
+#include "Deinterlace.hpp"
 #include "EncodeOptions.hpp"
 #include "HostMemory.hpp"
 #include "include/WatermarkCore.hpp"
@@ -194,7 +195,8 @@ struct ColorMetadata {
     AVColorSpace matrix = AVCOL_SPC_UNSPECIFIED;
 };
 
-AVColorSpace usableColorSpace(const AVColorSpace space) { return space == AVCOL_SPC_RESERVED ? AVCOL_SPC_UNSPECIFIED : space; }
+// frames are encoded as YUV, and cuvid reports 0 (RGB) for streams without a matrix
+AVColorSpace usableColorSpace(const AVColorSpace space) { return space == AVCOL_SPC_RESERVED || space == AVCOL_SPC_RGB ? AVCOL_SPC_UNSPECIFIED : space; }
 
 std::optional<std::pair<float, float>> colorMatrixWeights(const AVColorSpace space) {
     switch (space) {
@@ -534,7 +536,7 @@ AVFramePtr firstHardwareFrame(AVCodecContext* decoder, const VideoSession* sessi
 }
 
 bool gpuTonemapUnsupported(const AVCodecParameters* codecParams) {
-    const bool hdr = codecParams->color_trc == AVCOL_TRC_SMPTE2084 || codecParams->color_trc == AVCOL_TRC_ARIB_STD_B67;
+    const bool hdr = isHDR(codecParams->color_trc);
     const bool bt2020 = codecParams->color_space == AVCOL_SPC_BT2020_NCL || codecParams->color_space == AVCOL_SPC_UNSPECIFIED;
     const bool bt2020Primaries = codecParams->color_primaries == AVCOL_PRI_BT2020 || codecParams->color_primaries == AVCOL_PRI_UNSPECIFIED;
     return hdr && (codecParams->color_trc != AVCOL_TRC_SMPTE2084 || !bt2020 || !bt2020Primaries || codecParams->color_range == AVCOL_RANGE_JPEG);
@@ -543,7 +545,7 @@ bool gpuTonemapUnsupported(const AVCodecParameters* codecParams) {
 // CPU-decoded BT.2020 PQ 4:2:0 10-bit uploaded and tonemapped on GPU
 bool gpuTonemapsCpuFrames(const VideoSession* s, const AVCodecContext* decoder) {
     const auto* params = s->videoStream->codecpar;
-    return isHDR(decoder) && !gpuTonemapUnsupported(params) && decoder->pix_fmt == AV_PIX_FMT_YUV420P10LE && decoder->color_range != AVCOL_RANGE_JPEG && (params->width & 1) == 0 &&
+    return isHDR(params->color_trc) && !gpuTonemapUnsupported(params) && decoder->pix_fmt == AV_PIX_FMT_YUV420P10LE && decoder->color_range != AVCOL_RANGE_JPEG && (params->width & 1) == 0 &&
            (params->height & 1) == 0;
 }
 
@@ -575,7 +577,7 @@ bool nvdecUnsupportedFormat(const AVCodecParameters* codecParams) {
     if (!format)
         return false; // let decoder inspect bitstream when demuxer has no format yet
     const bool supportedChroma = (format->log2_chroma_w == 1 && format->log2_chroma_h <= 1) || (format->log2_chroma_w == 0 && format->log2_chroma_h == 0);
-    const bool hdr = codecParams->color_trc == AVCOL_TRC_SMPTE2084 || codecParams->color_trc == AVCOL_TRC_ARIB_STD_B67;
+    const bool hdr = isHDR(codecParams->color_trc);
     return (format->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM)) || format->nb_components < 3 || !supportedChroma ||
            format->comp[0].depth > 10 || (hdr && (format->log2_chroma_w != 1 || format->log2_chroma_h != 1));
 }
@@ -584,7 +586,7 @@ bool probeCudaConversion(AVCodecContext* decoder, VideoSession* session) {
     auto frame = firstHardwareFrame(decoder, session);
     if (!frame || frame->format != AV_PIX_FMT_CUDA || !frame->hw_frames_ctx || frame->width != decoder->width || frame->height != decoder->height)
         return false;
-    if (isHDR(decoder) || frame->color_trc == AVCOL_TRC_SMPTE2084 || frame->color_trc == AVCOL_TRC_ARIB_STD_B67)
+    if (isHDR(decoder->color_trc) || isHDR(frame->color_trc))
         return false; // SDR probe selected, newly discovered HDR needs software path
     const auto nativeFormat = decodedPixelFormat(frame.get());
     if (!isPixelFormatSupported(supportedHwFormats, nativeFormat))
@@ -726,12 +728,13 @@ AVCodecContextPtr openDecoderHWAccel(VideoSession* session) {
             session, std::format("NVDEC output format '{}' unsupported, falling back to software decoder (CPU).\n", av_get_pix_fmt_name(ctx->sw_pix_fmt) ? av_get_pix_fmt_name(ctx->sw_pix_fmt) : "?"));
         return openSoftwareDecoder(inputCodecParams, pktTimebase, session->settings.cpuThreads);
     }
-    if (isHDR(ctx.get()) && ctx->sw_pix_fmt != AV_PIX_FMT_P010LE && ctx->sw_pix_fmt != AV_PIX_FMT_P016LE) {
+    const bool hdr = isHDR(inputCodecParams->color_trc);
+    if (hdr && ctx->sw_pix_fmt != AV_PIX_FMT_P010LE && ctx->sw_pix_fmt != AV_PIX_FMT_P016LE) {
         videoLog(session, "This HDR surface requires software tone mapping, falling back to software decoder (CPU).\n");
         return openSoftwareDecoder(inputCodecParams, pktTimebase, session->settings.cpuThreads);
     }
     // probe conversion only when the watermark pipeline needs another surface format
-    if (!isHDR(ctx.get()) && ctx->sw_pix_fmt != AV_PIX_FMT_NV12) {
+    if (!hdr && ctx->sw_pix_fmt != AV_PIX_FMT_NV12) {
         try {
             if (!probeCudaConversion(ctx.get(), session)) {
                 videoLog(session, "NVDEC could not decode and convert the first frame, falling back to software decoder (CPU).\n");
@@ -824,7 +827,7 @@ bool probeOpenCLDecoder(AVCodecContext* decoder, VideoSession* session) {
     if (frame->format != AV_PIX_FMT_D3D11 || !frame->hw_frames_ctx)
         return false;
     session->decodedFormat = decodedPixelFormat(frame.get());
-    session->isHdr = isHDR(decoder) || frame->color_trc == AVCOL_TRC_SMPTE2084 || frame->color_trc == AVCOL_TRC_ARIB_STD_B67;
+    session->isHdr = isHDR(decoder->color_trc) || isHDR(frame->color_trc);
     if (session->isHdr) {
         const auto transfer = frame->color_trc == AVCOL_TRC_UNSPECIFIED ? decoder->color_trc : frame->color_trc;
         const auto matrix = frame->colorspace == AVCOL_SPC_UNSPECIFIED ? decoder->colorspace : frame->colorspace;
@@ -950,7 +953,7 @@ string getFilterGraphString(const VideoSession* s, const AVCodecContext* decoder
     if (s->useHwDecoder)
         return "";
 #endif
-    if (!isHDR(decoder)) {
+    if (!isHDR(s)) {
         // detection reads only the luma plane
         if (s->outputFormat == AV_PIX_FMT_NONE && hasPlanarLuma8(s->decodedFormat))
             return "";
@@ -1004,6 +1007,23 @@ ImageBuffer& lumaBuffer(VideoSession* s) {
     return s->inputFrame;
 }
 #endif
+
+// HEVC delivers each field as its own flagged frame, no rows are combed there
+FieldOrder combedFieldOrder(const VideoSession* s, const AVFrame* frame) { return s->videoStream->codecpar->codec_id == AV_CODEC_ID_HEVC ? FieldOrder::Progressive : fieldOrder(frame); }
+
+void reportInterlacing(VideoSession* s, const FieldOrder order, const bool rebuilt) {
+    if (std::exchange(s->reportedInterlacing, true))
+        return;
+    videoLog(s, std::format("Interlaced frames detected ({} field first), {}.\n", order == FieldOrder::TopFirst ? "top" : "bottom",
+                    rebuilt ? "deinterlacing" : "their pixel format (" + pixelFormatName(s->decodedFormat) + ") cannot be deinterlaced"));
+}
+
+// before any scaling, a chroma conversion would mix the two fields
+void deinterlaceFrame(VideoSession* s, AVFramePtr& frame) {
+    const FieldOrder order = combedFieldOrder(s, frame.get());
+    if (order != FieldOrder::Progressive)
+        reportInterlacing(s, order, s->deinterlacer.apply(frame));
+}
 
 // one copy for a plane without row padding on either side (large copies are measurably faster than one per row)
 void copyPlane(uint8_t* dst, const int dstPitch, const uint8_t* src, const int srcPitch, const int width, const int height) {
@@ -1197,6 +1217,10 @@ bool drainEncoderPackets(VideoSession* s, const bool draining = false) {
             reportEncodedFormat(s, pkt);
 
         s->frameDurations.restore(pkt);
+        if (s->presentationOrderDts) {
+            const int64_t frameTicks = nominalFrameDuration(s->outputEncoderCtx->framerate, s->outputEncoderCtx->time_base);
+            pkt->dts = s->presentationOrderDts->next(pkt->pts, pkt->dts, frameTicks > 0 ? frameTicks : pkt->duration);
+        }
         av_packet_rescale_ts(pkt, s->outputEncoderCtx->time_base, outVideoStream->time_base);
         pkt->stream_index = s->outputVideoStreamIndex;
         pkt->pos = -1;
@@ -1415,9 +1439,10 @@ void detectWatermark(VideoSession* s, int& framesCount, const AVFrame* frame) {
 }
 
 #if defined(_USE_OPENCL_)
-// unselected 8-bit SDR frames go straight from the decoder surface to an encoder surface
-bool directOpenCLCopy(const VideoSession* s, const VideoMode mode, const bool selected) {
-    return mode == VideoMode::EMBED && s->openclVideoOutput && s->outputFormat == AV_PIX_FMT_YUV420P && !selected && !s->isHdr && s->decodedFormat == AV_PIX_FMT_NV12;
+// unselected progressive 8-bit SDR frames go straight from the decoder surface to an encoder surface
+bool directOpenCLCopy(const VideoSession* s, const AVFrame* frame, const VideoMode mode, const bool selected) {
+    return mode == VideoMode::EMBED && combedFieldOrder(s, frame) == FieldOrder::Progressive && s->openclVideoOutput && s->outputFormat == AV_PIX_FMT_YUV420P && !selected && !s->isHdr &&
+           s->decodedFormat == AV_PIX_FMT_NV12;
 }
 
 // submits the GPU copies of a frame as soon as it is decoded, processOpenCLFrame consumes them in decode order
@@ -1427,7 +1452,7 @@ void stageOpenCLFrame(VideoSession* s, const AVFrame* frame, const int frameInde
         return;
     if (!s->openclVideoFrame || (mode == VideoMode::EMBED && s->openclVideoFrame->planarFormat() != s->outputFormat))
         s->openclVideoFrame = OclQueueManager::getInstance().getVideoInterop()->createFrame(frame, OclQueueManager::getInstance().getQueueRaw(), s->isHdr, s->outputFormat);
-    if (directOpenCLCopy(s, mode, selected))
+    if (directOpenCLCopy(s, frame, mode, selected))
         s->openclVideoOutput->stage(frame);
     else // SDR detection reads luma only
         s->openclVideoFrame->stage(frame, mode == VideoMode::DETECT && !s->isHdr);
@@ -1491,6 +1516,26 @@ void embedHdrFrameOpenCL(VideoSession* s, int& framesCount, const AVFrame* frame
     ++framesCount;
 }
 
+// packed planes of interlaced surfaces go to a second buffer, D3D11 shares the first one read-only
+cl::Buffer progressiveOpenCLFrame(VideoSession* s, const AVFrame* frame, const cl::Buffer& packed, const VideoMode mode) {
+    const FieldOrder order = combedFieldOrder(s, frame);
+    if (order == FieldOrder::Progressive)
+        return packed;
+    reportInterlacing(s, order, true);
+    auto& manager = OclQueueManager::getInstance();
+    const auto [height, width] = s->videoDims();
+    // detection packs only the luma plane
+    const bool lumaOnly = mode == VideoMode::DETECT;
+    const PlanarLayout layout = lumaOnly ? PlanarLayout{width, height} : outputLayout(s);
+    if (s->progressivePlanes.empty())
+        s->progressivePlanes = OclArray<uint8_t>(static_cast<int>(layout.bytes()), manager.getQueueRaw());
+    const cl::Buffer progressive = s->progressivePlanes.clBuffer();
+    for (int plane = 0; plane < (lumaOnly ? 1 : 3); ++plane)
+        cl_utils::launchDeinterlacePlane(
+            packed, progressive, layout.offset(plane), plane == 0 ? layout.width : layout.chromaWidth, plane == 0 ? layout.height : layout.chromaHeight, rebuiltRowParity(order), manager.getQueue());
+    return progressive;
+}
+
 void processOpenCLFrame(VideoSession* s, const AVFrame* frame, int& framesCount, const VideoMode mode, EncodeQueue* encoder = nullptr) {
     const bool selected = framesCount % s->settings.watermarkInterval == 0;
     if (mode == VideoMode::DETECT && !selected) {
@@ -1498,7 +1543,7 @@ void processOpenCLFrame(VideoSession* s, const AVFrame* frame, int& framesCount,
         return;
     }
     auto& manager = OclQueueManager::getInstance();
-    if (directOpenCLCopy(s, mode, selected)) {
+    if (directOpenCLCopy(s, frame, mode, selected)) {
         AVFramePtr encoded(s->openclVideoOutput->copyFrom(frame));
         const auto timing = frameTiming(s, frame);
         encoded->pts = timing.pts;
@@ -1508,7 +1553,8 @@ void processOpenCLFrame(VideoSession* s, const AVFrame* frame, int& framesCount,
         return;
     }
     const auto& copied = s->openclVideoFrame->copyFrom(frame);
-    const auto& packed = s->isHdr ? s->openclHdrTonemap->convert(copied, hdrMobius(s), chromaSiting(s->inputDecoderCtx.get(), frame), selected ? lumaBuffer(s).clBuffer() : cl::Buffer{}) : copied;
+    const cl::Buffer packed = s->isHdr ? s->openclHdrTonemap->convert(copied, hdrMobius(s), chromaSiting(s->inputDecoderCtx.get(), frame), selected ? lumaBuffer(s).clBuffer() : cl::Buffer{})
+                                       : progressiveOpenCLFrame(s, frame, copied, mode);
     const auto [height, width] = s->videoDims();
     if (selected) {
         if (!s->isHdr)
@@ -1701,6 +1747,9 @@ int processFrames(VideoSession* s, const bool needsFilter, const int filterInter
     int droppedRun = 0;
     constexpr int maxDroppedRun = 32;
     StreamShapeWatch shapeWatch(s->videoStream->codecpar);
+#if defined(_USE_CUDA_)
+    HiddenFrames hiddenFrames;
+#endif
     bool hasFirstFrameColor = false;
     ColorMetadata firstFrameColor;
     // lookahead queue lets decode engine run ahead of watermark processing
@@ -1719,6 +1768,10 @@ int processFrames(VideoSession* s, const bool needsFilter, const int filterInter
                 break;
             checkAv(ret, "FFmpeg decoding error");
             checkError((frame->hw_frames_ctx != nullptr) != s->useHwDecoder, s->useHwDecoder ? "Hardware decoder returned a software frame" : "Software decoder returned a hardware frame");
+#if defined(_USE_CUDA_)
+            if (s->useHwDecoder && hiddenFrames.take(frame.get()))
+                continue;
+#endif
 #if defined(_USE_OPENCL_)
             mapOpenCLVideoFrame(frame, s);
 #endif
@@ -1738,8 +1791,12 @@ int processFrames(VideoSession* s, const bool needsFilter, const int filterInter
                 hasFirstFrameColor = true;
             }
             const int frameIndex = decodedFrames();
-            if (needsFilter && frameIndex % filterInterval == 0)
-                filterFrame(frame, filteredFrame, s);
+            if (frameIndex % filterInterval == 0) {
+                if (!s->useHwDecoder)
+                    deinterlaceFrame(s, frame);
+                if (needsFilter)
+                    filterFrame(frame, filteredFrame, s);
+            }
             if (frame->format != AV_PIX_FMT_D3D11) {
                 const AVPixelFormat layout = decodedPixelFormat(frame.get());
                 int minimumStrides[4]{};
@@ -1800,6 +1857,10 @@ int processFrames(VideoSession* s, const bool needsFilter, const int filterInter
                 }
             } else if (sendRet >= 0) {
                 droppedRun = 0;
+#if defined(_USE_CUDA_)
+                if (s->useHwDecoder)
+                    hiddenFrames.sent(packet.get());
+#endif
                 drainDecodedFrames();
             }
         } else if (s->outputFormatCtx) {
@@ -1852,7 +1913,7 @@ AVCodecContextPtr openDecoder(VideoSession* session) {
 #if defined(_USE_CUDA_)
     // NVDEC opens HDR only for GPU conversion
     if (decoder && session->useHwDecoder)
-        session->isHdr = isHDR(decoder.get());
+        session->isHdr = isHDR(session->videoStream->codecpar->color_trc);
 #endif
     return decoder;
 }
@@ -2023,7 +2084,7 @@ std::string defaultHardwareEncodeOptions() {
 // 8-bit planar YUV format of encoded frames, source chroma if supported, else 4:2:0
 // CUDA and D3D11/QSV validate native 4:2:2/4:4:4 surfaces on selected GPU
 AVPixelFormat negotiateOutputFormat(const VideoSession* s, const AVCodec* encoder, const bool cudaSurfaces) {
-    if (s->isHdr || isHDR(s->inputDecoderCtx.get()))
+    if (isHDR(s))
         return AV_PIX_FMT_YUV420P;
     const AVPixelFormat preferred = planar8Bit(s->decodedFormat);
     if (s->settings.useHwEncoder) {
@@ -2051,10 +2112,10 @@ void reportChromaConversion(const VideoSession* s, const std::string& codecName,
     const auto* source = av_pix_fmt_desc_get(s->decodedFormat);
     if (!source || source->nb_components < 3 || keepsChroma(s->outputFormat, s->decodedFormat))
         return;
-    const std::string reason = s->isHdr || isHDR(s->inputDecoderCtx.get()) ? "HDR tonemapping outputs 4:2:0"
-                               : rejected                                  ? std::format("Encoder '{}' cannot encode {} on this GPU", codecName, pixelFormatName(planar8Bit(s->decodedFormat)))
-                               : s->settings.useHwEncoder                  ? "Hardware encoder '" + codecName + "' receives 4:2:0 surfaces"
-                                                                           : "Encoder '" + codecName + "' cannot keep this chroma resolution";
+    const std::string reason = isHDR(s)                   ? "HDR tonemapping outputs 4:2:0"
+                               : rejected                 ? std::format("Encoder '{}' cannot encode {} on this GPU", codecName, pixelFormatName(planar8Bit(s->decodedFormat)))
+                               : s->settings.useHwEncoder ? "Hardware encoder '" + codecName + "' receives 4:2:0 surfaces"
+                                                          : "Encoder '" + codecName + "' cannot keep this chroma resolution";
     videoLog(s, std::format("{}: the source chroma ({}) is converted to {}.\n", reason, pixelFormatName(s->decodedFormat), pixelFormatName(s->outputFormat)));
 }
 
@@ -2181,14 +2242,15 @@ void initOutputEncoder(VideoSession* s) {
         encCtx->sample_aspect_ratio = av_guess_sample_aspect_ratio(s->inputFormatCtx.get(), s->inputFormatCtx->streams[s->videoStreamIndex], nullptr);
 
         // tonemapped HDR to SDR writes SDR metadata, not source HDR flags
-        const bool inputIsHDR = s->isHdr || isHDR(s->inputDecoderCtx.get());
+        const bool inputIsHDR = isHDR(s);
+        const AVCodecParameters* const source = s->videoStream->codecpar;
         // deprecated full range J formats are full range even without tag
-        const AVColorRange streamRange = s->videoStream->codecpar->color_range != AVCOL_RANGE_UNSPECIFIED ? s->videoStream->codecpar->color_range : s->inputDecoderCtx->color_range;
+        const AVColorRange streamRange = source->color_range != AVCOL_RANGE_UNSPECIFIED ? source->color_range : s->inputDecoderCtx->color_range;
         const AVColorRange sourceRange = streamRange == AVCOL_RANGE_UNSPECIFIED && withoutFullRangeAlias(s->inputDecoderCtx->pix_fmt) != s->inputDecoderCtx->pix_fmt ? AVCOL_RANGE_JPEG : streamRange;
         encCtx->color_range = inputIsHDR ? AVCOL_RANGE_MPEG : sourceRange;
-        encCtx->color_primaries = inputIsHDR ? AVCOL_PRI_BT709 : s->inputDecoderCtx->color_primaries;
-        encCtx->color_trc = inputIsHDR ? AVCOL_TRC_BT709 : s->inputDecoderCtx->color_trc;
-        encCtx->colorspace = inputIsHDR ? AVCOL_SPC_BT709 : usableColorSpace(s->inputDecoderCtx->colorspace);
+        encCtx->color_primaries = inputIsHDR ? AVCOL_PRI_BT709 : source->color_primaries;
+        encCtx->color_trc = inputIsHDR ? AVCOL_TRC_BT709 : source->color_trc;
+        encCtx->colorspace = inputIsHDR ? AVCOL_SPC_BT709 : usableColorSpace(source->color_space);
         // unresampled chroma planes keep source sample position
         const bool sameChroma = keepsChroma(s->outputFormat, s->decodedFormat) && keepsChroma(s->decodedFormat, s->outputFormat);
         encCtx->chroma_sample_location = sameChroma ? s->inputDecoderCtx->chroma_sample_location : AVCHROMA_LOC_UNSPECIFIED;
@@ -2312,6 +2374,8 @@ void initOutputEncoder(VideoSession* s) {
     checkAv(headerRet, "Failed to write output container header");
 
     s->outputEncoderCtx = std::move(encCtx);
+    if (codecName.ends_with("_qsv"))
+        s->presentationOrderDts.emplace();
     videoLog(s, "Encoder: " + codecName + ": \"" + s->settings.encodeOutputPath + "\"\n\n");
 #if defined(_USE_OPENCL_)
     if (s->openclVideoOutput)

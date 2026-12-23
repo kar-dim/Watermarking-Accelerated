@@ -1,8 +1,10 @@
 #include "../Watermarking-Core/AuxiliaryMux.hpp"
 #include "../Watermarking-Core/AvUtil.hpp"
 #include "../Watermarking-Core/CheckedSize.hpp"
+#include "../Watermarking-Core/Deinterlace.hpp"
 #include "../Watermarking-Core/EncodeOptions.hpp"
 #include "../Watermarking-Core/half_float.hpp"
+#include "../Watermarking-Core/ImageDecoders.hpp"
 #include "../Watermarking-Core/ImagePixels.hpp"
 #include "../Watermarking-Core/utils.hpp"
 #include "../Watermarking-Core/video_utils.hpp"
@@ -46,6 +48,7 @@ extern "C" {
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <gtest/gtest.h>
 #include <iomanip>
@@ -69,6 +72,8 @@ extern "C" {
 // needs <cstdio> first (FILE)
 #include <jpeglib.h>
 #include <png.h>
+#include <webp/encode.h>
+#include <zlib.h>
 
 #if defined(_USE_EIGEN_)
 #include "../Watermarking-Core/utils.hpp"
@@ -223,6 +228,27 @@ void forEachDevice(Check&& check) {
 #endif
 }
 #endif
+
+// forEachDevice for tests that also run on Eigen
+template <typename Check>
+void forEachBackendDevice(Check&& check) {
+#if defined(_USE_GPU_)
+    forEachDevice(check);
+#else
+    check(std::string("CPU"));
+#endif
+}
+
+// true when the selected device can process decoder surfaces
+bool sharesVideoSurfaces() {
+#if defined(_USE_OPENCL_)
+    return OclQueueManager::getInstance().getVideoInterop() != nullptr;
+#elif defined(_USE_CUDA_)
+    return true;
+#else
+    return false;
+#endif
+}
 
 // wait for backend work before copying the embedded pixels to the host
 SessionPixelData embedAndRead(ImageSession* session) {
@@ -426,6 +452,158 @@ bool decodesWithNvJpeg(const fs::path& path) {
 }
 #endif
 
+void writeBytes(const fs::path& path, const std::vector<uint8_t>& bytes) {
+    std::ofstream output(path, std::ios::binary);
+    ASSERT_TRUE(output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())));
+}
+
+void append(std::vector<uint8_t>& bytes, const std::vector<uint8_t>& more) { bytes.insert(bytes.end(), more.begin(), more.end()); }
+
+// little endian integers of the image file headers
+void append16(std::vector<uint8_t>& bytes, const uint32_t value) { append(bytes, {static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8)}); }
+void append32(std::vector<uint8_t>& bytes, const uint32_t value) {
+    append16(bytes, value);
+    append16(bytes, value >> 16);
+}
+
+// the pixels as a file with this EXIF orientation stores them
+std::vector<uint8_t> storedPixels(const std::vector<uint8_t>& displayed, const int width, const int height, const int channels, const int orientation) {
+    const int storedWidth = orientation >= 5 ? height : width;
+    const int storedHeight = orientation >= 5 ? width : height;
+    std::vector<uint8_t> stored(displayed.size());
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x) {
+            const auto [storedX, storedY] = orientedSource(x, y, storedWidth, storedHeight, orientation);
+            for (int channel = 0; channel < channels; ++channel)
+                stored[(static_cast<size_t>(storedY) * storedWidth + storedX) * channels + channel] = displayed[(static_cast<size_t>(y) * width + x) * channels + channel];
+        }
+    return stored;
+}
+
+// TIFF header and IFD0 with only the orientation tag
+std::vector<uint8_t> exifOrientationBlock(const int orientation) { return {'I', 'I', 0x2A, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, static_cast<uint8_t>(orientation), 0, 0, 0, 0, 0, 0, 0}; }
+
+struct TiffFixture {
+    int width = 0;
+    int height = 0;
+    int channels = 3;
+    int photometric = 2;
+    int compression = 1;
+    int predictor = 1;
+    int orientation = 1;
+    int rowsPerStrip = 16;
+};
+
+// 8-bit TIFF with interleaved strips, the bundled libtiff cannot write Deflate
+std::vector<uint8_t> tiffFile(const TiffFixture& tiff, const std::vector<uint8_t>& pixels) {
+    const size_t rowBytes = static_cast<size_t>(tiff.width) * tiff.channels;
+    std::vector<uint8_t> file{'I', 'I', 0x2A, 0, 0, 0, 0, 0};
+    std::vector<uint32_t> offsets, sizes;
+    for (int top = 0; top < tiff.height; top += tiff.rowsPerStrip) {
+        const int rows = std::min(tiff.rowsPerStrip, tiff.height - top);
+        std::vector<uint8_t> strip(pixels.begin() + static_cast<ptrdiff_t>(top * rowBytes), pixels.begin() + static_cast<ptrdiff_t>((top + rows) * rowBytes));
+        if (tiff.predictor == 2)
+            for (int row = 0; row < rows; ++row)
+                for (size_t i = rowBytes - 1; i >= static_cast<size_t>(tiff.channels); --i)
+                    strip[row * rowBytes + i] -= strip[row * rowBytes + i - tiff.channels];
+        if (tiff.compression != 1) {
+            uLongf size = compressBound(static_cast<uLong>(strip.size()));
+            std::vector<uint8_t> packed(size);
+            EXPECT_EQ(compress(packed.data(), &size, strip.data(), static_cast<uLong>(strip.size())), Z_OK);
+            packed.resize(size);
+            strip = std::move(packed);
+        }
+        offsets.push_back(static_cast<uint32_t>(file.size()));
+        sizes.push_back(static_cast<uint32_t>(strip.size()));
+        append(file, strip);
+    }
+    if (file.size() % 2 != 0)
+        file.push_back(0);
+    // arrays longer than one value live outside the directory
+    const auto arrayOffset = [&file](const std::vector<uint32_t>& values) {
+        if (values.size() == 1)
+            return values.front();
+        const auto offset = static_cast<uint32_t>(file.size());
+        for (const uint32_t value : values)
+            append32(file, value);
+        return offset;
+    };
+    const uint32_t offsetsAt = arrayOffset(offsets), sizesAt = arrayOffset(sizes);
+    const auto bitsAt = static_cast<uint32_t>(file.size());
+    for (int channel = 0; channel < tiff.channels; ++channel)
+        append16(file, 8);
+    if (file.size() % 2 != 0)
+        file.push_back(0);
+    const auto directory = static_cast<uint32_t>(file.size());
+    const auto strips = static_cast<uint32_t>(offsets.size());
+    constexpr uint32_t shortType = 3, longType = 4;
+    const std::vector<std::array<uint32_t, 4>> entries{
+        {256, longType,  1,                                    static_cast<uint32_t>(tiff.width)       },
+        {257, longType,  1,                                    static_cast<uint32_t>(tiff.height)      },
+        {258, shortType, static_cast<uint32_t>(tiff.channels),
+         tiff.channels > 2    ? bitsAt
+            : tiff.channels == 2 ? 0x80008u
+                                 : 8u                                                                  },
+        {259, shortType, 1,                                    static_cast<uint32_t>(tiff.compression) },
+        {262, shortType, 1,                                    static_cast<uint32_t>(tiff.photometric) },
+        {273, longType,  strips,                               offsetsAt                               },
+        {274, shortType, 1,                                    static_cast<uint32_t>(tiff.orientation) },
+        {277, shortType, 1,                                    static_cast<uint32_t>(tiff.channels)    },
+        {278, longType,  1,                                    static_cast<uint32_t>(tiff.rowsPerStrip)},
+        {279, longType,  strips,                               sizesAt                                 },
+        {317, shortType, 1,                                    static_cast<uint32_t>(tiff.predictor)   },
+    };
+    append16(file, static_cast<uint32_t>(entries.size()));
+    for (const auto& [tag, type, count, value] : entries) {
+        append16(file, tag);
+        append16(file, type);
+        append32(file, count);
+        append32(file, value);
+    }
+    append32(file, 0);
+    for (int byte = 0; byte < 4; ++byte)
+        file[4 + byte] = static_cast<uint8_t>(directory >> (8 * byte));
+    return file;
+}
+
+// uncompressed BMP, "extra" holds the palette or the bit masks and "rows" the padded pixel rows
+std::vector<uint8_t> bmpFile(const int width, const int height, const int bits, const int compression, const int usedColors, const std::vector<uint8_t>& extra, const std::vector<uint8_t>& rows) {
+    std::vector<uint8_t> file{'B', 'M'};
+    const auto offset = static_cast<uint32_t>(54 + extra.size());
+    append32(file, static_cast<uint32_t>(offset + rows.size()));
+    append32(file, 0);
+    append32(file, offset);
+    append32(file, 40);
+    append32(file, static_cast<uint32_t>(width));
+    append32(file, static_cast<uint32_t>(height));
+    append16(file, 1);
+    append16(file, static_cast<uint32_t>(bits));
+    append32(file, static_cast<uint32_t>(compression));
+    append32(file, 0);
+    append32(file, 0);
+    append32(file, 0);
+    append32(file, static_cast<uint32_t>(usedColors));
+    append32(file, 0);
+    append(file, extra);
+    append(file, rows);
+    return file;
+}
+
+// RGB pixels as they are loaded, before any watermark
+OriginalPixelData loadedPixels(const fs::path& path) {
+    ImageHandle image = createImageSession(defaultPassword, defaultP, defaultPsnr);
+    loadImage(image.get(), path.string(), true);
+    return takeOriginalPixelData(image.get());
+}
+
+void expectLoads(const fs::path& path, const std::vector<uint8_t>& expected, const int width, const int height, const int channels = 3) {
+    const OriginalPixelData loaded = loadedPixels(path);
+    EXPECT_EQ(loaded.width, width) << path.filename();
+    EXPECT_EQ(loaded.height, height) << path.filename();
+    EXPECT_EQ(loaded.channels, channels) << path.filename();
+    EXPECT_TRUE(loaded.pixels == expected) << path.filename();
+}
+
 // look up one key in a parsed option dictionary, empty when absent
 std::string dictValue(const video_utils::ParsedEncodeOptions& parsed, const char* key) {
     const AVDictionaryEntry* entry = av_dict_get(parsed.dictionary.get(), key, nullptr, 0);
@@ -452,7 +630,7 @@ int fixtureSample(const int plane, const int row, const int col, const int index
 // HDR fixtures use one uniform frame, SDR regression clip uses 100 textured frames
 void writeVideoFixture(const fs::path& path, const bool deep, const AVColorTransferCharacteristic transfer, const bool textured = false, const char* encoderName = nullptr,
     const AVPixelFormat sourceFormat = AV_PIX_FMT_NONE, const AVColorRange colorRange = AVCOL_RANGE_MPEG, const std::initializer_list<std::pair<const char*, const char*>> encoderOverrides = {},
-    const bool coloredChroma = false, const std::pair<int, int> texturedSize = {320, 180}) {
+    const bool coloredChroma = false, const std::pair<int, int> texturedSize = {320, 180}, const video_utils::FieldOrder fields = video_utils::FieldOrder::Progressive) {
     using namespace video_utils;
     AVFormatContext* rawOutput = nullptr;
     checkAv(avformat_alloc_output_context2(&rawOutput, nullptr, "matroska", path.string().c_str()), "Allocate fixture muxer");
@@ -467,9 +645,15 @@ void writeVideoFixture(const fs::path& path, const bool deep, const AVColorTrans
     encoder->framerate = {30, 1};
     encoder->pix_fmt = sourceFormat != AV_PIX_FMT_NONE ? sourceFormat : (deep ? AV_PIX_FMT_YUV420P10LE : AV_PIX_FMT_YUV420P);
     encoder->color_range = colorRange;
-    encoder->color_primaries = transfer == AVCOL_TRC_BT709 ? AVCOL_PRI_BT709 : AVCOL_PRI_BT2020;
-    encoder->color_trc = transfer;
-    encoder->colorspace = transfer == AVCOL_TRC_BT709 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT2020_NCL;
+    if (transfer != AVCOL_TRC_UNSPECIFIED) {
+        encoder->color_primaries = transfer == AVCOL_TRC_BT709 ? AVCOL_PRI_BT709 : AVCOL_PRI_BT2020;
+        encoder->color_trc = transfer;
+        encoder->colorspace = transfer == AVCOL_TRC_BT709 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT2020_NCL;
+    }
+    if (fields != FieldOrder::Progressive) {
+        encoder->flags |= AV_CODEC_FLAG_INTERLACED_DCT | AV_CODEC_FLAG_INTERLACED_ME;
+        encoder->field_order = fields == FieldOrder::TopFirst ? AV_FIELD_TT : AV_FIELD_BB;
+    }
     if (output->oformat->flags & AVFMT_GLOBALHEADER)
         encoder->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     AVDictionary* encoderOptions = nullptr;
@@ -505,6 +689,8 @@ void writeVideoFixture(const fs::path& path, const bool deep, const AVColorTrans
     frame->color_primaries = encoder->color_primaries;
     frame->color_trc = encoder->color_trc;
     frame->colorspace = encoder->colorspace;
+    if (fields != FieldOrder::Progressive)
+        frame->flags |= AV_FRAME_FLAG_INTERLACED | (fields == FieldOrder::TopFirst ? AV_FRAME_FLAG_TOP_FIELD_FIRST : 0);
     checkAv(av_frame_get_buffer(frame.get(), 32), "Allocate fixture pixels");
     AVPacketPtr packet(av_packet_alloc());
     if (!packet)
@@ -528,7 +714,9 @@ void writeVideoFixture(const fs::path& path, const bool deep, const AVColorTrans
             const int height = plane == 0 ? frame->height : AV_CEIL_RSHIFT(frame->height, descriptor->log2_chroma_h);
             for (int row = 0; row < height; ++row)
                 for (int col = 0; col < width; ++col) {
-                    const int value = textured && (plane == 0 || transfer != AVCOL_TRC_BT709 || coloredChroma) ? fixtureSample(plane, row, col, index) : 128;
+                    // the second field shows a later moment
+                    const int moment = index + (fields != FieldOrder::Progressive && (row & 1) == rebuiltRowParity(fields) ? 5 : 0);
+                    const int value = textured && (plane == 0 || transfer != AVCOL_TRC_BT709 || coloredChroma) ? fixtureSample(plane, row, col, moment) : 128;
                     auto* line = frame->data[plane] + row * frame->linesize[plane];
                     if (deep)
                         reinterpret_cast<uint16_t*>(line)[col] = static_cast<uint16_t>(value * 4);
@@ -647,6 +835,8 @@ std::pair<int, AVColorTransferCharacteristic> firstVideoLuma(const fs::path& pat
 struct DecodedVideo {
     AVPixelFormat format = AV_PIX_FMT_NONE;
     AVColorRange range = AVCOL_RANGE_UNSPECIFIED;
+    AVColorSpace matrix = AVCOL_SPC_UNSPECIFIED;
+    bool interlaced = false;
     int width = 0;
     int height = 0;
     int chromaWidth = 0;
@@ -682,6 +872,7 @@ DecodedVideo decodeVideoPlanes(const fs::path& path) {
             if (video.frames.empty()) {
                 video.format = static_cast<AVPixelFormat>(frame->format);
                 video.range = frame->color_range;
+                video.matrix = parameters->color_space;
                 video.width = frame->width;
                 video.height = frame->height;
                 video.chromaWidth = AV_CEIL_RSHIFT(frame->width, descriptor->log2_chroma_w);
@@ -689,6 +880,7 @@ DecodedVideo decodeVideoPlanes(const fs::path& path) {
             }
             if (frame->format != video.format || frame->width != video.width || frame->height != video.height)
                 throw std::runtime_error("Video frame layout changed");
+            video.interlaced |= (frame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
             auto& planes = video.frames.emplace_back();
             for (int plane = 0; plane < 3; ++plane) {
                 const int width = plane == 0 ? video.width : video.chromaWidth, height = plane == 0 ? video.height : video.chromaHeight;
@@ -707,6 +899,112 @@ DecodedVideo decodeVideoPlanes(const fs::path& path) {
     checkAv(avcodec_send_packet(decoder.get(), nullptr), "Flush test decoder");
     receive();
     return video;
+}
+
+// copies the packets of a 30 fps video, "frameTime" gives the new time of each frame in 1/30000 seconds
+void remuxVideo(const fs::path& source, const fs::path& path, const std::function<int64_t(int64_t)>& frameTime) {
+    using namespace video_utils;
+    AVFormatContext* rawInput = nullptr;
+    checkAv(avformat_open_input(&rawInput, source.string().c_str(), nullptr, nullptr), "Open remux source");
+    AVFormatContextPtr input(rawInput);
+    checkAv(avformat_find_stream_info(input.get(), nullptr), "Read remux source streams");
+    AVFormatContext* rawOutput = nullptr;
+    checkAv(avformat_alloc_output_context2(&rawOutput, nullptr, nullptr, path.string().c_str()), "Allocate remuxer");
+    AVOutputFormatContextPtr output(rawOutput);
+    AVStream* stream = avformat_new_stream(output.get(), nullptr);
+    if (!stream)
+        throw std::runtime_error("Allocate remux stream");
+    checkAv(avcodec_parameters_copy(stream->codecpar, input->streams[0]->codecpar), "Copy remux parameters");
+    stream->codecpar->codec_tag = 0;
+    // an undeclared rate is guessed from the timestamps, far above what encoders accept
+    stream->avg_frame_rate = input->streams[0]->avg_frame_rate;
+    stream->time_base = {1, 30000};
+    checkAv(avio_open(&output->pb, path.string().c_str(), AVIO_FLAG_WRITE), "Open remux output");
+    checkAv(avformat_write_header(output.get(), nullptr), "Write remux header");
+    AVPacketPtr packet(av_packet_alloc());
+    if (!packet)
+        throw std::runtime_error("Allocate remux packet");
+    // Matroska stores no dts, the reorder delay of the stream gives it
+    for (int64_t decoded = 0; av_read_frame(input.get(), packet.get()) >= 0; ++decoded) {
+        // times are rounded to milliseconds, whole frame numbers keep them exact
+        const int64_t frame = av_rescale_q(packet->pts, input->streams[0]->time_base, AVRational{1, 30});
+        packet->pts = frameTime(frame);
+        packet->dts = frameTime(decoded - input->streams[0]->codecpar->video_delay);
+        packet->duration = frameTime(frame + 1) - packet->pts;
+        packet->pos = -1;
+        av_packet_rescale_ts(packet.get(), AVRational{1, 30000}, stream->time_base);
+        checkAv(av_interleaved_write_frame(output.get(), packet.get()), "Write remux packet");
+    }
+    checkAv(av_write_trailer(output.get()), "Write remux trailer");
+    checkAv(avio_closep(&output->pb), "Close remux output");
+}
+
+#if defined(_USE_GPU_)
+// presentation times of the video packets in milliseconds, in display order
+std::vector<int64_t> presentationTimes(const fs::path& path) {
+    using namespace video_utils;
+    AVFormatContext* rawInput = nullptr;
+    checkAv(avformat_open_input(&rawInput, path.string().c_str(), nullptr, nullptr), "Open timed video");
+    AVFormatContextPtr input(rawInput);
+    AVPacketPtr packet(av_packet_alloc());
+    if (!packet)
+        throw std::runtime_error("Allocate timing packet");
+    std::vector<int64_t> times;
+    while (av_read_frame(input.get(), packet.get()) >= 0) {
+        times.push_back(av_rescale_q(packet->pts, input->streams[packet->stream_index]->time_base, AVRational{1, 1000}));
+        av_packet_unref(packet.get());
+    }
+    std::sort(times.begin(), times.end());
+    return times;
+}
+#endif
+
+// the deinterlacing rule in plain arithmetic: samples outside both kept neighbors blend into the best matching direction
+int deinterlacedSample(const std::function<int(int, int)>& sample, const int x, const int y, const int width, const int height, const int depth) {
+    if (y == 0 || y == height - 1)
+        return height == 1 ? sample(x, y) : sample(x, y == 0 ? 1 : y - 1);
+    const double scale = 1 << (depth - 8);
+    const auto above = [&](const int column) { return sample(std::clamp(column, 0, width - 1), y - 1); };
+    const auto below = [&](const int column) { return sample(std::clamp(column, 0, width - 1), y + 1); };
+    const int woven = sample(x, y);
+    double bestCost = std::numeric_limits<double>::max(), spatial = 0;
+    for (int slant = -2; slant <= 2; ++slant) {
+        double cost = 6 * scale * std::abs(slant);
+        for (int tap = -1; tap <= 1; ++tap)
+            cost += std::abs(above(x + slant + tap) - below(x - slant + tap));
+        if (cost < bestCost) {
+            bestCost = cost;
+            spatial = (above(x + slant) + below(x - slant)) / 2.0;
+        }
+    }
+    const double overshoot = std::max(std::min(above(x), below(x)) - woven, woven - std::max(above(x), below(x)));
+    const double weight = std::clamp((overshoot - 4 * scale) / (8 * scale), 0.0, 1.0);
+    return static_cast<int>(std::floor(woven + ((spatial - woven) * weight) + 0.5));
+}
+
+// deinterlaces every plane of a decoded 8-bit video
+void deinterlaceReference(DecodedVideo& video, const video_utils::FieldOrder order) {
+    for (auto& planes : video.frames)
+        for (int plane = 0; plane < 3; ++plane) {
+            const int width = plane == 0 ? video.width : video.chromaWidth, height = plane == 0 ? video.height : video.chromaHeight;
+            const std::vector<uint8_t> woven = planes[plane];
+            const auto sample = [&](const int x, const int y) { return static_cast<int>(woven[static_cast<size_t>(y) * width + x]); };
+            for (int y = video_utils::rebuiltRowParity(order); y < height; y += 2)
+                for (int x = 0; x < width; ++x)
+                    planes[plane][static_cast<size_t>(y) * width + x] = static_cast<uint8_t>(deinterlacedSample(sample, x, y, width, height, 8));
+        }
+}
+
+// lossless output against the expected frames: chroma always equal, luma changed only by the watermark on the selected frames
+void expectWatermarkedFrames(const DecodedVideo& output, const DecodedVideo& expected, const int interval, const size_t firstFrame = 0) {
+    ASSERT_EQ(output.frames.size() + firstFrame, expected.frames.size());
+    ASSERT_EQ(output.format, expected.format);
+    for (size_t index = 0; index < output.frames.size(); ++index) {
+        const auto& actual = output.frames[index];
+        const auto& reference = expected.frames[index + firstFrame];
+        EXPECT_EQ(actual[0] != reference[0], index % interval == 0) << "luma of frame " << index;
+        EXPECT_TRUE(actual[1] == reference[1] && actual[2] == reference[2]) << "chroma of frame " << index;
+    }
 }
 
 // checks the watermarked output of a colored fixture: chroma as the source (8-bit scale), luma unchanged on the skipped frames,
@@ -1518,6 +1816,18 @@ TEST_F(WatermarkTest, PredictionOrderUpdateKeepsTheWatermark) {
     EXPECT_EQ(original.pixels, embedAndRead(session.get()).pixels);
 }
 
+// a p change creates a new engine, saving before the next embed must not blame the image
+TEST_F(WatermarkTest, PredictionOrderUpdateNeedsANewEmbedBeforeSaving) {
+    embedImage(session.get());
+    const std::string output = (tempDir / "updated.png").string();
+    updateSessionParams(session.get(), 5, defaultPsnr);
+    EXPECT_THROW(saveImageExact(session.get(), output), std::logic_error);
+    EXPECT_FALSE(fs::exists(output));
+    embedImage(session.get());
+    saveImageExact(session.get(), output);
+    EXPECT_TRUE(fs::exists(output));
+}
+
 TEST_F(WatermarkTest, SupportsEveryDocumentedPredictionOrder) {
     for (const int predictionOrder : {3, 5, 7, 9}) {
         ImageHandle pSession = createImageSession(defaultPassword, predictionOrder, defaultPsnr);
@@ -2258,6 +2568,222 @@ TEST_F(WatermarkTest, LoadsJpegVariantsLikeLibjpeg) {
 }
 
 // JPEG has no alpha channel: 4 component (CMYK) JPEG is rejected instead of taking K as the alpha
+// nvJPEG treats every color JPEG as YCbCr, files with RGB components must go to libjpeg
+TEST_F(WatermarkTest, LoadsJpegsWithRgbComponents) {
+    constexpr int width = 97, height = 65;
+    const std::vector<uint8_t> pixels = jpegTestPattern(width, height, 3);
+    const auto detected = [](const fs::path& path) {
+        const std::vector<uint8_t> file = readBytes(path);
+        return ImageDecoders::jpegStoresRgb(file.data(), file.size());
+    };
+    const fs::path standard = tempDir / "ycbcr.jpg";
+    writeJpeg(standard, pixels, width, height, 3, 2, false);
+    EXPECT_FALSE(detected(standard));
+    for (const bool adobeMarker : {true, false}) {
+        SCOPED_TRACE(adobeMarker ? "Adobe marker" : "component names");
+        std::vector<uint8_t> jpeg(pixels.size() * 2 + 65536);
+        unsigned char* buffer = jpeg.data();
+        unsigned long size = static_cast<unsigned long>(jpeg.size());
+        jpeg_compress_struct compressor{};
+        jpeg_error_mgr errors{};
+        compressor.err = jpeg_std_error(&errors);
+        jpeg_create_compress(&compressor);
+        jpeg_mem_dest(&compressor, &buffer, &size);
+        compressor.image_width = width;
+        compressor.image_height = height;
+        compressor.input_components = 3;
+        compressor.in_color_space = JCS_RGB;
+        jpeg_set_defaults(&compressor);
+        jpeg_set_colorspace(&compressor, JCS_RGB);
+        jpeg_set_quality(&compressor, 95, TRUE);
+        compressor.write_Adobe_marker = adobeMarker ? TRUE : FALSE;
+        jpeg_start_compress(&compressor, TRUE);
+        for (int row = 0; row < height; ++row) {
+            JSAMPROW rowPointer = const_cast<uint8_t*>(pixels.data()) + static_cast<size_t>(row) * width * 3;
+            jpeg_write_scanlines(&compressor, &rowPointer, 1);
+        }
+        jpeg_finish_compress(&compressor);
+        jpeg_destroy_compress(&compressor);
+        ASSERT_EQ(buffer, jpeg.data());
+        jpeg.resize(size);
+        const fs::path path = tempDir / std::format("rgb_{}.jpg", adobeMarker);
+        writeBytes(path, jpeg);
+        EXPECT_TRUE(detected(path));
+        // a cut header must not read past the end
+        for (size_t cut = 0; cut < 200; ++cut) {
+            const std::vector<uint8_t> partial(jpeg.begin(), jpeg.begin() + static_cast<ptrdiff_t>(cut));
+            ImageDecoders::jpegStoresRgb(partial.data(), partial.size());
+        }
+        const DecodedJpeg reference = decodeJpeg(path);
+        expectLoads(path, reference.pixels, width, height);
+        int64_t error = 0;
+        for (size_t i = 0; i < pixels.size(); ++i)
+            error += std::abs(reference.pixels[i] - pixels[i]);
+        EXPECT_LT(static_cast<double>(error) / pixels.size(), 4.0);
+    }
+}
+
+// CImg reads short palettes as black and always assumes 5-5-5 for 16-bit pixels
+TEST_F(WatermarkTest, LoadsBmpPalettesAndBitMasks) {
+    constexpr int width = 67, height = 41;
+    const auto index = [](const int x, const int y, const int colors) { return ((x * 5) + (y * 3) + (x * y / 7)) % colors; };
+    const auto expected = [&](const auto& color) {
+        std::vector<uint8_t> pixels;
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+                for (const int value : color(x, y))
+                    pixels.push_back(static_cast<uint8_t>(value));
+        return pixels;
+    };
+    const auto paletteColor = [](const int entry) { return std::array<int, 3>{(entry * 37 + 11) & 255, (entry * 91 + 5) & 255, (entry * 53 + 200) & 255}; };
+    const auto palette = [&](const int colors) {
+        std::vector<uint8_t> bytes;
+        for (int entry = 0; entry < colors; ++entry) {
+            const auto [red, green, blue] = paletteColor(entry);
+            append(bytes, {static_cast<uint8_t>(blue), static_cast<uint8_t>(green), static_cast<uint8_t>(red), 0});
+        }
+        return bytes;
+    };
+    for (const auto& [bits, colors] : {
+             std::pair{1, 2  },
+             {4, 11 },
+             {8, 200},
+             {8, 256}
+    }) {
+        const size_t rowBytes = ((static_cast<size_t>(width) * bits + 31) / 32) * 4;
+        std::vector<uint8_t> rows(rowBytes * height);
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+                rows[(height - 1 - y) * rowBytes + (x * bits / 8)] |= static_cast<uint8_t>(index(x, y, colors) << (8 - bits - (x * bits % 8)));
+        const fs::path path = tempDir / std::format("palette_{}_{}.bmp", bits, colors);
+        writeBytes(path, bmpFile(width, height, bits, 0, colors, palette(colors), rows));
+        expectLoads(path, expected([&](const int x, const int y) { return paletteColor(index(x, y, colors)); }), width, height);
+    }
+
+    struct Layout {
+        const char* name;
+        std::array<int, 3> shift;
+        std::array<int, 3> highest;
+        bool masks;
+    };
+    for (const Layout& layout : {
+             Layout{"565", {11, 5, 0}, {31, 63, 31}, true },
+             Layout{"555", {10, 5, 0}, {31, 31, 31}, false}
+    }) {
+        const auto field = [&](const int x, const int y, const int channel) { return index(x + (channel * 9), y + channel, layout.highest[channel] + 1); };
+        const size_t rowBytes = ((static_cast<size_t>(width) * 16 + 31) / 32) * 4;
+        std::vector<uint8_t> rows;
+        // negative heights store the top row first
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x)
+                append16(rows, static_cast<uint32_t>((field(x, y, 0) << layout.shift[0]) | (field(x, y, 1) << layout.shift[1]) | field(x, y, 2)));
+            rows.resize((y + 1) * rowBytes);
+        }
+        std::vector<uint8_t> masks;
+        for (int channel = 0; layout.masks && channel < 3; ++channel)
+            append32(masks, static_cast<uint32_t>(layout.highest[channel] << layout.shift[channel]));
+        const fs::path path = tempDir / std::format("{}.bmp", layout.name);
+        writeBytes(path, bmpFile(width, -height, 16, layout.masks ? 3 : 0, 0, masks, rows));
+        expectLoads(path, expected([&](const int x, const int y) {
+            std::array<int, 3> color{};
+            for (int channel = 0; channel < 3; ++channel)
+                color[channel] = (field(x, y, channel) * 510 + layout.highest[channel]) / (2 * layout.highest[channel]);
+            return color;
+        }),
+            width, height);
+    }
+
+    // truncated pixels and run length encoding are errors, not black rows
+    const std::vector<uint8_t> incomplete(static_cast<size_t>(width) * 4 * 10);
+    writeBytes(tempDir / "cut.bmp", bmpFile(width, height, 32, 0, 0, {}, incomplete));
+    writeBytes(tempDir / "rle.bmp", bmpFile(width, height, 8, 1, 16, palette(16), incomplete));
+    EXPECT_THROW(loadedPixels(tempDir / "cut.bmp"), std::runtime_error);
+    EXPECT_THROW(loadedPixels(tempDir / "rle.bmp"), std::runtime_error);
+}
+
+TEST_F(WatermarkTest, LoadsDeflateTiffsAndRejectsDamagedOnes) {
+    constexpr int width = 83, height = 61;
+    const std::vector<uint8_t> rgb = jpegTestPattern(width, height, 3), gray = jpegTestPattern(width, height, 1);
+    const fs::path path = tempDir / "image.tif";
+    for (const int compression : {1, 8, 32946})
+        for (const int predictor : {1, 2}) {
+            if (compression == 1 && predictor == 2)
+                continue;
+            SCOPED_TRACE(std::format("compression {} predictor {}", compression, predictor));
+            for (const int rowsPerStrip : {7, height}) {
+                writeBytes(path, tiffFile({.width = width, .height = height, .compression = compression, .predictor = predictor, .rowsPerStrip = rowsPerStrip}, rgb));
+                expectLoads(path, rgb, width, height);
+            }
+            writeBytes(path, tiffFile({.width = width, .height = height, .channels = 1, .photometric = 1, .compression = compression, .predictor = predictor}, gray));
+            expectLoads(path, gray, width, height, 1);
+        }
+
+    const std::vector<uint8_t> valid = tiffFile({.width = width, .height = height, .compression = 8, .predictor = 2}, rgb);
+    std::vector<uint8_t> damaged = valid;
+    std::fill_n(damaged.begin() + 40, 12, uint8_t{0xFF});
+    writeBytes(path, damaged);
+    EXPECT_THROW(loadedPixels(path), std::runtime_error);
+    writeBytes(path, {valid.begin(), valid.begin() + static_cast<ptrdiff_t>(valid.size() / 2)});
+    EXPECT_THROW(loadedPixels(path), std::runtime_error);
+    writeBytes(path, tiffFile({.width = width, .height = height, .compression = 50000}, rgb));
+    EXPECT_THROW(loadedPixels(path), std::runtime_error);
+}
+
+TEST_F(WatermarkTest, PngTiffAndWebpOrientationsLoadUpright) {
+    constexpr int width = 45, height = 70;
+    const std::vector<uint8_t> displayed = jpegTestPattern(width, height, 3);
+    for (int orientation = 1; orientation <= 8; ++orientation) {
+        SCOPED_TRACE(orientation);
+        const int storedWidth = orientation >= 5 ? height : width, storedHeight = orientation >= 5 ? width : height;
+        const std::vector<uint8_t> stored = storedPixels(displayed, width, height, 3, orientation);
+        const std::vector<uint8_t> exif = exifOrientationBlock(orientation);
+
+        const fs::path tiff = tempDir / "oriented.tif";
+        writeBytes(tiff, tiffFile({.width = storedWidth, .height = storedHeight, .orientation = orientation}, stored));
+        expectLoads(tiff, displayed, width, height);
+
+        const fs::path png = tempDir / "oriented.png";
+        png_image image{};
+        image.version = PNG_IMAGE_VERSION;
+        image.width = static_cast<png_uint_32>(storedWidth);
+        image.height = static_cast<png_uint_32>(storedHeight);
+        image.format = PNG_FORMAT_RGB;
+        ASSERT_NE(png_image_write_to_file(&image, png.string().c_str(), 0, stored.data(), 0, nullptr), 0);
+        std::vector<uint8_t> chunk{'e', 'X', 'I', 'f'};
+        append(chunk, exif);
+        const uLong crc = crc32(0, chunk.data(), static_cast<uInt>(chunk.size()));
+        chunk.insert(chunk.begin(), {0, 0, 0, static_cast<uint8_t>(exif.size())});
+        for (int shift = 24; shift >= 0; shift -= 8)
+            chunk.push_back(static_cast<uint8_t>(crc >> shift));
+        std::vector<uint8_t> pngBytes = readBytes(png);
+        // after IHDR or before IEND
+        pngBytes.insert(orientation % 2 == 0 ? pngBytes.begin() + 33 : pngBytes.end() - 12, chunk.begin(), chunk.end());
+        writeBytes(png, pngBytes);
+        expectLoads(png, displayed, width, height);
+
+        const fs::path webp = tempDir / "oriented.webp";
+        uint8_t* encoded = nullptr;
+        const size_t encodedSize = WebPEncodeLosslessRGB(stored.data(), storedWidth, storedHeight, storedWidth * 3, &encoded);
+        ASSERT_GT(encodedSize, 12U);
+        std::vector<uint8_t> webpBytes{'W', 'E', 'B', 'P', 'V', 'P', '8', 'X', 10, 0, 0, 0, 8, 0, 0, 0};
+        for (const int size : {storedWidth - 1, storedHeight - 1})
+            append(webpBytes, {static_cast<uint8_t>(size), static_cast<uint8_t>(size >> 8), 0});
+        webpBytes.insert(webpBytes.end(), encoded + 12, encoded + encodedSize);
+        WebPFree(encoded);
+        // some writers keep the marker of JPEG files
+        std::vector<uint8_t> payload = orientation % 2 == 0 ? std::vector<uint8_t>{'E', 'x', 'i', 'f', 0, 0} : std::vector<uint8_t>{};
+        append(payload, exif);
+        append(webpBytes, {'E', 'X', 'I', 'F'});
+        append32(webpBytes, static_cast<uint32_t>(payload.size()));
+        append(webpBytes, payload);
+        std::vector<uint8_t> riff{'R', 'I', 'F', 'F'};
+        append32(riff, static_cast<uint32_t>(webpBytes.size()));
+        append(riff, webpBytes);
+        writeBytes(webp, riff);
+        expectLoads(webp, displayed, width, height);
+    }
+}
+
 TEST_F(WatermarkTest, RejectsCmykJpeg) {
     constexpr int width = 32;
     constexpr int height = 24;
@@ -4055,6 +4581,182 @@ TEST_F(WatermarkTest, EmbedsOnlyOnTheRequestedVideoInterval) {
     EXPECT_GT(sorted[sorted.size() / 2], 0.5f);
 }
 
+TEST_F(WatermarkTest, DeinterlacesVideoBeforeEmbedding) {
+    using video_utils::FieldOrder;
+    session.reset();
+    constexpr int interval = 7;
+    struct Source {
+        const char* encoder;
+        FieldOrder order;
+        bool hardwareDecoder;
+    };
+    std::vector<Source> sources{
+        {"ffv1", FieldOrder::TopFirst,    false},
+        {"ffv1", FieldOrder::BottomFirst, false}
+    };
+#if defined(_USE_OPENCL_)
+    // NVDEC deinterlaces with its own filter, only OpenCL shares this rule on hardware surfaces
+    sources.push_back({"libx264", FieldOrder::TopFirst, true});
+    sources.push_back({"libx264", FieldOrder::BottomFirst, true});
+#endif
+    for (const auto& [encoder, order, hardwareDecoder] : sources) {
+        const std::string name = std::format("{}-{}", encoder, order == FieldOrder::TopFirst ? "top" : "bottom");
+        const auto input = tempDir / std::format("interlaced-{}.mkv", name);
+        const bool ffv1 = std::string_view(encoder) == "ffv1";
+        // older FFV1 levels do not store the field order
+        writeVideoFixture(input, false, AVCOL_TRC_BT709, true, encoder, AV_PIX_FMT_NONE, AVCOL_RANGE_MPEG,
+            {
+                ffv1 ? std::pair{"level",  "3"        }
+                  : std::pair{"preset", "ultrafast"}
+        },
+            true, {320, 180}, order);
+        DecodedVideo expected = decodeVideoPlanes(input);
+        ASSERT_TRUE(expected.interlaced);
+        deinterlaceReference(expected, order);
+        forEachBackendDevice([&](const std::string& device) {
+            SCOPED_TRACE(name + " on " + device);
+            auto settings = makeVideoSettings(input.string());
+            settings.useHwDecoder = hardwareDecoder;
+            settings.watermarkInterval = interval;
+            settings.encodeOptions = "-c:v ffv1";
+            settings.encodeOutputPath = (tempDir / "progressive.mkv").string();
+            auto video = initVideo(settings);
+            EXPECT_EQ(video->useHwDecoder, hardwareDecoder && sharesVideoSurfaces());
+            testing::internal::CaptureStdout();
+            const int frames = embedVideo(video.get());
+            const std::string log = testing::internal::GetCapturedStdout();
+            ASSERT_EQ(frames, 100);
+            video.reset();
+            EXPECT_NE(log.find("Interlaced frames detected"), std::string::npos) << log;
+            const DecodedVideo output = decodeVideoPlanes(settings.encodeOutputPath);
+            EXPECT_FALSE(output.interlaced);
+            expectWatermarkedFrames(output, expected, interval);
+
+            settings.videoFile = settings.encodeOutputPath;
+            settings.encodeOutputPath.clear();
+            auto detection = initVideo(settings);
+            int detectedFrames = 0;
+            auto correlations = capturedCorrelations(detection.get(), detectedFrames);
+            ASSERT_EQ(correlations.size(), 15U);
+            std::sort(correlations.begin(), correlations.end());
+            EXPECT_GT(correlations[correlations.size() / 2], 0.5f);
+        });
+    }
+}
+
+// HEVC delivers single fields with the interlaced flag, rebuilding their rows would only blur them
+TEST_F(WatermarkTest, HevcFieldPicturesAreNotDeinterlaced) {
+    session.reset();
+    constexpr int interval = 7;
+    for (const AVPixelFormat format : {AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV422P}) {
+        const std::string name = av_get_pix_fmt_name(format);
+        const auto input = tempDir / ("fields-" + name + ".mkv");
+        writeVideoFixture(input, false, AVCOL_TRC_BT709, true, "libx265", format, AVCOL_RANGE_MPEG,
+            {
+                {"preset",      "ultrafast"            },
+                {"x265-params", "interlace=tff:pools=2"}
+        },
+            true);
+        const DecodedVideo source = decodeVideoPlanes(input);
+        ASSERT_TRUE(source.interlaced);
+        forEachBackendDevice([&](const std::string& device) {
+            SCOPED_TRACE(name + " on " + device);
+            auto settings = makeVideoSettings(input.string());
+            settings.useHwDecoder = sharesVideoSurfaces();
+            settings.watermarkInterval = interval;
+            settings.encodeOptions = "-c:v ffv1";
+            settings.encodeOutputPath = (tempDir / "fields-out.mkv").string();
+            ASSERT_EQ(embedVideo(initVideo(settings).get()), 100);
+            expectWatermarkedFrames(decodeVideoPlanes(settings.encodeOutputPath), source, interval);
+        });
+    }
+}
+
+// cuvid ignores the discard flag of the packets, the hidden frames must not come back
+TEST_F(WatermarkTest, FramesHiddenByAnMp4EditListStayHidden) {
+    session.reset();
+    constexpr int interval = 7, hiddenFrames = 13;
+    const auto source = tempDir / "full.mkv", trimmed = tempDir / "trimmed.mp4";
+    writeVideoFixture(source, false, AVCOL_TRC_BT709, true, "libx264", AV_PIX_FMT_NONE, AVCOL_RANGE_MPEG, {}, true);
+    // negative times are written as an edit list, like a cut without re-encoding
+    remuxVideo(source, trimmed, [](const int64_t frame) { return (frame - hiddenFrames) * 1000; });
+    const DecodedVideo expected = decodeVideoPlanes(source);
+    forEachBackendDevice([&](const std::string& device) {
+        SCOPED_TRACE(device);
+        auto settings = makeVideoSettings(trimmed.string());
+        settings.useHwDecoder = sharesVideoSurfaces();
+        settings.watermarkInterval = interval;
+        settings.encodeOptions = "-c:v ffv1";
+        settings.encodeOutputPath = (tempDir / "trimmed-out.mkv").string();
+        ASSERT_EQ(embedVideo(initVideo(settings).get()), 100 - hiddenFrames);
+        expectWatermarkedFrames(decodeVideoPlanes(settings.encodeOutputPath), expected, interval, hiddenFrames);
+    });
+}
+
+// cuvid reports an RGB matrix when the stream has no color description, the output tag must come from the source
+TEST_F(WatermarkTest, ColorMatrixTagFollowsTheSourceStream) {
+    session.reset();
+    for (const auto& [encoder, transfer, matrix] : {
+             std::tuple{"mpeg2video", AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_UNSPECIFIED},
+             std::tuple{"libvpx-vp9", AVCOL_TRC_BT709,       AVCOL_SPC_BT709      },
+             std::tuple{"libx264",    AVCOL_TRC_BT709,       AVCOL_SPC_BT709      }
+    }) {
+        if (!avcodec_find_encoder_by_name(encoder))
+            continue;
+        const auto input = tempDir / std::format("tagged-{}.mkv", encoder);
+        writeVideoFixture(input, false, transfer, true, encoder);
+        ASSERT_EQ(decodeVideoPlanes(input).matrix, matrix);
+        forEachBackendDevice([&](const std::string& device) {
+            SCOPED_TRACE(encoder + (" on " + device));
+            auto settings = makeVideoSettings(input.string());
+            settings.useHwDecoder = sharesVideoSurfaces();
+            settings.watermarkInterval = 50;
+            settings.encodeOptions = "-c:v libx264 -preset ultrafast";
+            settings.encodeOutputPath = (tempDir / "tagged-out.mkv").string();
+            ASSERT_EQ(embedVideo(initVideo(settings).get()), 100);
+            EXPECT_EQ(decodeVideoPlanes(settings.encodeOutputPath).matrix, matrix);
+        });
+    }
+}
+
+#if defined(_USE_GPU_)
+// QSV derives the dts from the nominal rate, the muxer repair then moved the presentation times
+TEST_F(WatermarkTest, HardwareEncodersKeepVariableFrameTimes) {
+    session.reset();
+    const auto constant = tempDir / "constant.mkv", variable = tempDir / "variable.mkv";
+    writeVideoFixture(constant, false, AVCOL_TRC_BT709, true);
+    // gaps of 20, 20, 100 and 35 ms
+    remuxVideo(constant, variable, [](const int64_t frame) { return ((frame / 4 * 175) + std::array<int64_t, 4>{0, 20, 40, 140}[frame % 4]) * 30; });
+    const std::vector<int64_t> expected = presentationTimes(variable);
+    ASSERT_EQ(expected.size(), 100U);
+    ASSERT_EQ(expected[3], 140);
+    forEachDevice([&](const std::string& device) {
+        if (!sharesVideoSurfaces())
+            return;
+#if defined(_USE_OPENCL_)
+        const auto vendor = OclQueueManager::getInstance().getDevice().getInfo<CL_DEVICE_VENDOR_ID>();
+        const auto encoders = vendor == 0x8086   ? std::vector<std::string>{"h264_qsv -bf 3", "hevc_qsv -bf 3", "hevc_qsv", "av1_qsv"}
+                              : vendor == 0x1002 ? std::vector<std::string>{"hevc_amf"}
+                                                 : std::vector<std::string>{"hevc_nvenc -bf 3"};
+#else
+        const std::vector<std::string> encoders{"h264_nvenc -bf 3", "hevc_nvenc -bf 3"};
+#endif
+        for (const auto& encoder : encoders) {
+            SCOPED_TRACE(encoder + " on " + device);
+            auto settings = makeVideoSettings(variable.string());
+            settings.useHwEncoder = true;
+            settings.watermarkInterval = 50;
+            settings.encodeOptions = "-c:v " + encoder;
+            settings.encodeOutputPath = (tempDir / "variable-out.mkv").string();
+            auto video = initVideo(settings);
+            ASSERT_EQ(embedVideo(video.get()), 100);
+            video.reset();
+            EXPECT_EQ(presentationTimes(settings.encodeOutputPath), expected);
+        }
+    });
+}
+#endif
+
 TEST_F(WatermarkTest, RefusesToOverwriteTheInputVideo) {
     VideoSettings settings = makeVideoSettings(shortVideoFixture().string());
     settings.encodeOutputPath = shortVideoFixture().string();
@@ -5024,6 +5726,167 @@ TEST(VideoTimestampTest, RepairsOnlyInvalidDecodeTimestamps) {
     EXPECT_EQ(packet.dts, 92);
     EXPECT_EQ(packet.pts, 92);
 }
+
+TEST(VideoTimestampTest, RebuildsDecodeTimestampsOfVariableFrameRates) {
+    // coded order of a B-pyramid, presentation times of a variable rate
+    const std::array<int64_t, 9> times{1000, 1010, 1045, 1050, 1120, 1130, 1210, 1215, 1300};
+    constexpr std::array<int, 9> codedOrder{0, 4, 2, 1, 3, 8, 6, 5, 7};
+    constexpr int64_t frameTicks = 33;
+    video_utils::PresentationOrderDts timestamps;
+    int64_t last = std::numeric_limits<int64_t>::min();
+    for (size_t packet = 0; packet < codedOrder.size(); ++packet) {
+        const int64_t pts = times[codedOrder[packet]];
+        const int64_t nominalDts = times[0] + ((static_cast<int64_t>(packet) - 2) * frameTicks);
+        const int64_t dts = timestamps.next(pts, nominalDts, frameTicks);
+        EXPECT_GT(dts, last) << packet;
+        EXPECT_LE(dts, pts) << packet;
+        last = dts;
+    }
+    // without reordering the dts is the pts
+    video_utils::PresentationOrderDts intraOnly;
+    for (const int64_t pts : times)
+        EXPECT_EQ(intraOnly.next(pts, pts, frameTicks), pts);
+    EXPECT_EQ(video_utils::PresentationOrderDts().next(AV_NOPTS_VALUE, 5, frameTicks), 5);
+}
+
+TEST(VideoTimestampTest, MatchesHiddenFramesByTimestampAndOrder) {
+    video_utils::HiddenFrames hidden;
+    const auto send = [&](const int64_t pts, const bool discard) {
+        AVPacket packet{};
+        packet.pts = pts;
+        packet.flags = discard ? AV_PKT_FLAG_DISCARD : 0;
+        hidden.sent(&packet);
+    };
+    const auto take = [&](const int64_t pts) {
+        AVFrame frame{};
+        frame.pts = pts;
+        frame.best_effort_timestamp = pts;
+        return hidden.take(&frame);
+    };
+    send(0, true);
+    send(30, false);
+    send(10, true);
+    send(20, false);
+    // a second edit shows the same packet again
+    send(10, false);
+    EXPECT_TRUE(take(0));
+    EXPECT_TRUE(take(10));
+    EXPECT_FALSE(take(10));
+    EXPECT_FALSE(take(20));
+    EXPECT_FALSE(take(30));
+    EXPECT_FALSE(take(40)) << "unknown timestamps stay visible";
+}
+
+TEST(DeinterlaceTest, MatchesTheRuleForPlanarAndPackedLayouts) {
+    using namespace video_utils;
+    Deinterlacer deinterlacer;
+    uint32_t state = 99;
+    for (const AVPixelFormat format : {AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_P010LE, AV_PIX_FMT_GRAY8}) {
+        const auto* descriptor = av_pix_fmt_desc_get(format);
+        for (const auto& [width, height] : {
+                 std::pair{162, 90},
+                 {16,  16},
+                 {17,  5 },
+                 {2,   2 },
+                 {1,   1 }
+        })
+            for (const FieldOrder order : {FieldOrder::TopFirst, FieldOrder::BottomFirst}) {
+                SCOPED_TRACE(std::format("{} {}x{} {}", descriptor->name, width, height, order == FieldOrder::TopFirst ? "top" : "bottom"));
+                AVFramePtr frame(av_frame_alloc());
+                frame->format = format;
+                frame->width = width;
+                frame->height = height;
+                frame->pts = 1234;
+                frame->flags |= AV_FRAME_FLAG_INTERLACED | (order == FieldOrder::TopFirst ? AV_FRAME_FLAG_TOP_FIELD_FIRST : 0);
+                ASSERT_GE(av_frame_get_buffer(frame.get(), 0), 0);
+                const auto position = [&](const AVFrame* image, const int component, const int x, const int y) {
+                    const auto& layout = descriptor->comp[component];
+                    return image->data[layout.plane] + (static_cast<ptrdiff_t>(y) * image->linesize[layout.plane]) + (static_cast<ptrdiff_t>(x) * layout.step) + layout.offset;
+                };
+                const auto sample = [&](const AVFrame* image, const int component, const int x, const int y) {
+                    const uint8_t* bytes = position(image, component, x, y);
+                    const auto& layout = descriptor->comp[component];
+                    return layout.depth == 8 ? static_cast<int>(bytes[0]) : (bytes[0] | (bytes[1] << 8)) >> layout.shift;
+                };
+                const auto componentSize = [&](const int component) {
+                    const bool chroma = component > 0;
+                    return std::pair{AV_CEIL_RSHIFT(width, chroma ? descriptor->log2_chroma_w : 0), AV_CEIL_RSHIFT(height, chroma ? descriptor->log2_chroma_h : 0)};
+                };
+                for (int component = 0; component < descriptor->nb_components; ++component) {
+                    const auto [columns, rows] = componentSize(component);
+                    const auto& layout = descriptor->comp[component];
+                    for (int y = 0; y < rows; ++y)
+                        for (int x = 0; x < columns; ++x) {
+                            state = (state * 1664525u) + 1013904223u;
+                            // calm and combed areas give every blend weight
+                            const int value = ((x * 4) + (y * 3) + ((y & 1) * (x / 3)) + static_cast<int>(state >> 28)) & 255;
+                            const int stored = ((value << (layout.depth - 8)) | static_cast<int>((state >> 20) & ((1u << (layout.depth - 8)) - 1))) << layout.shift;
+                            uint8_t* bytes = position(frame.get(), component, x, y);
+                            bytes[0] = static_cast<uint8_t>(stored);
+                            if (layout.depth > 8)
+                                bytes[1] = static_cast<uint8_t>(stored >> 8);
+                        }
+                }
+                const AVFramePtr woven(av_frame_clone(frame.get()));
+                const uint8_t* const wovenData = woven->data[0];
+                ASSERT_TRUE(deinterlacer.apply(frame));
+                EXPECT_NE(frame->data[0], wovenData) << "the decoder still reads its own frame";
+                EXPECT_EQ(fieldOrder(frame.get()), FieldOrder::Progressive);
+                EXPECT_EQ(frame->pts, 1234);
+                int wrong = 0;
+                for (int component = 0; component < descriptor->nb_components; ++component) {
+                    const auto [columns, rows] = componentSize(component);
+                    const auto source = [&](const int x, const int y) { return sample(woven.get(), component, x, y); };
+                    for (int y = 0; y < rows; ++y)
+                        for (int x = 0; x < columns; ++x) {
+                            const bool rebuilt = (y & 1) == rebuiltRowParity(order);
+                            const int expected = rebuilt ? deinterlacedSample(source, x, y, columns, rows, descriptor->comp[component].depth) : source(x, y);
+                            wrong += sample(frame.get(), component, x, y) != expected;
+                        }
+                }
+                EXPECT_EQ(wrong, 0);
+            }
+    }
+    AVFramePtr unsupported(av_frame_alloc());
+    unsupported->format = AV_PIX_FMT_MONOBLACK;
+    unsupported->width = unsupported->height = 16;
+    ASSERT_GE(av_frame_get_buffer(unsupported.get(), 0), 0);
+    EXPECT_FALSE(deinterlacer.apply(unsupported));
+}
+
+#if defined(_USE_OPENCL_)
+TEST(DeinterlaceTest, OpenCLKernelMatchesTheRule) {
+    using namespace video_utils;
+    constexpr int width = 163, height = 91;
+    constexpr size_t offset = 320;
+    std::vector<uint8_t> packed(offset + static_cast<size_t>(width) * height);
+    uint32_t state = 7;
+    for (size_t i = 0; i < packed.size(); ++i) {
+        state = (state * 1664525u) + 1013904223u;
+        const int x = static_cast<int>(i % width), y = static_cast<int>(i / width);
+        packed[i] = static_cast<uint8_t>((x * 4) + (y * 3) + ((y & 1) * (x / 3)) + (state >> 28));
+    }
+    const auto sample = [&](const int x, const int y) { return static_cast<int>(packed[offset + (static_cast<size_t>(y) * width) + x]); };
+    forEachDevice([&](const std::string& device) {
+        auto& manager = OclQueueManager::getInstance();
+        const OclArray<uint8_t> source(static_cast<int>(packed.size()), manager.getQueueRaw());
+        const OclArray<uint8_t> output(static_cast<int>(packed.size()), manager.getQueueRaw());
+        manager.getQueue().enqueueWriteBuffer(source.clBuffer(), CL_TRUE, 0, packed.size(), packed.data());
+        for (const FieldOrder order : {FieldOrder::TopFirst, FieldOrder::BottomFirst}) {
+            cl_utils::launchDeinterlacePlane(source.clBuffer(), output.clBuffer(), offset, width, height, rebuiltRowParity(order), manager.getQueue());
+            std::vector<uint8_t> actual(packed.size());
+            manager.getQueue().enqueueReadBuffer(output.clBuffer(), CL_TRUE, 0, actual.size(), actual.data());
+            int wrong = 0;
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x) {
+                    const int expected = (y & 1) == rebuiltRowParity(order) ? deinterlacedSample(sample, x, y, width, height, 8) : sample(x, y);
+                    wrong += actual[offset + (static_cast<size_t>(y) * width) + x] != expected;
+                }
+            EXPECT_EQ(wrong, 0) << device;
+        }
+    });
+}
+#endif
 
 TEST(VideoMuxTest, CopiesMatroskaAttachmentsAndDropsThemForMp4) {
     auto input = std::unique_ptr<AVFormatContext, decltype(&avformat_free_context)>(avformat_alloc_context(), avformat_free_context);

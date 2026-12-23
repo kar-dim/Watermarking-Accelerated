@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -19,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 extern "C" {
@@ -99,6 +101,62 @@ inline int64_t nominalFrameDuration(const AVRational frameRate, const AVRational
         return 0;
     return av_rescale_q(1, av_inv_q(frameRate), timeBase);
 }
+
+// rebuilds the dts of encoders that derive it from the nominal rate, wrong for variable frame rates
+// the dts is the smallest pts in a sliding window, like libavformat does
+class PresentationOrderDts {
+  public:
+    // all values in the encoder time base, the first packet's pts-dts lead gives the reorder depth
+    int64_t next(const int64_t pts, const int64_t encoderDts, const int64_t frameTicks) {
+        if (pts == AV_NOPTS_VALUE)
+            return encoderDts;
+        if (window_.empty()) {
+            window_.push_back(pts);
+            for (int64_t slot = reorderDepth(pts, encoderDts, frameTicks); slot >= 1; --slot)
+                window_.push_back(pts - (slot * frameTicks));
+        }
+        window_.front() = pts;
+        for (size_t i = 0; i + 1 < window_.size() && window_[i] > window_[i + 1]; ++i)
+            std::swap(window_[i], window_[i + 1]);
+        return window_.front();
+    }
+
+  private:
+    static constexpr int64_t maxReorderDepth = 16;
+    std::vector<int64_t> window_;
+
+    static int64_t reorderDepth(const int64_t pts, const int64_t encoderDts, const int64_t frameTicks) {
+        if (encoderDts == AV_NOPTS_VALUE || frameTicks <= 0 || pts <= encoderDts)
+            return 0;
+        return std::min((pts - encoderDts + (frameTicks / 2)) / frameTicks, maxReorderDepth);
+    }
+};
+
+// video frames that an MP4 edit list hides (for decoders that ignore the packet's discard flag)
+class HiddenFrames {
+  public:
+    void sent(const AVPacket* packet) {
+        if (packet->pts == AV_NOPTS_VALUE)
+            return;
+        // edits may reuse a pts
+        byPts_[packet->pts].push_back((packet->flags & AV_PKT_FLAG_DISCARD) != 0);
+        if (byPts_.size() > 4096)
+            byPts_.erase(byPts_.begin());
+    }
+    bool take(const AVFrame* frame) {
+        const auto found = byPts_.find(framePts(frame));
+        if (found == byPts_.end())
+            return false;
+        const bool hidden = found->second.front();
+        found->second.pop_front();
+        if (found->second.empty())
+            byPts_.erase(found);
+        return hidden;
+    }
+
+  private:
+    std::map<int64_t, std::deque<bool>> byPts_;
+};
 
 inline bool enforceMonotonicDts(AVPacket* packet, int64_t& lastWrittenDts) {
     if (packet->dts == AV_NOPTS_VALUE)

@@ -91,6 +91,57 @@ __kernel void pitched_to_float(
     }
 }
 
+__kernel void deinterlace_plane(
+    const __global uchar* restrict input,
+    __global uchar* restrict output,
+    const int offset,
+    const int width,
+    const int height,
+    const int rebuiltParity)
+{
+    const int x = get_global_id(0);
+    const int y = get_global_id(1);
+    if (x >= width || y >= height)
+        return;
+    const int position = offset + y * width + x;
+    const int woven = input[position];
+    const bool hasAbove = y > 0;
+    const bool hasBelow = y + 1 < height;
+    if ((y & 1) != rebuiltParity || (!hasAbove && !hasBelow)) {
+        output[position] = (uchar)woven;
+        return;
+    }
+    if (!hasAbove || !hasBelow) {
+        output[position] = input[hasAbove ? position - width : position + width];
+        return;
+    }
+    const __global uchar* above = input + offset + (y - 1) * width;
+    const __global uchar* below = input + offset + (y + 1) * width;
+    const int straightAbove = above[x];
+    const int straightBelow = below[x];
+    const int overshoot = max(min(straightAbove, straightBelow) - woven, woven - max(straightAbove, straightBelow));
+    const int weight = clamp(overshoot - 4, 0, 8);
+    if (weight == 0) {
+        output[position] = (uchar)woven;
+        return;
+    }
+    // the direction in which the two kept rows agree
+    int bestCost = INT_MAX;
+    int spatialSum = 0;
+    for (int slant = -2; slant <= 2; slant++) {
+        int cost = 6 * (slant < 0 ? -slant : slant);
+        for (int tap = -1; tap <= 1; tap++) {
+            const int difference = (int)above[clamp(x + slant + tap, 0, width - 1)] - (int)below[clamp(x - slant + tap, 0, width - 1)];
+            cost += difference < 0 ? -difference : difference;
+        }
+        if (cost < bestCost) {
+            bestCost = cost;
+            spatialSum = (int)above[clamp(x + slant, 0, width - 1)] + (int)below[clamp(x - slant, 0, width - 1)];
+        }
+    }
+    output[position] = (uchar)((16 * woven + (spatialSum - 2 * woven) * weight + 8) >> 4);
+}
+
 // uint8 col-major (1 or 3 channel) to float col-major grayscale, with optional RGB weighting
 __kernel void u8_to_float_gray(
     const __global uchar* restrict input,

@@ -2,6 +2,7 @@
 #include "CheckedSize.hpp"
 #include "cimg_init.h"
 #include "common_utils.hpp"
+#include "ImageDecoders.hpp"
 #include "ImageFileBuffer.hpp"
 #include "ImagePixels.hpp"
 #include "include/Utf8Path.hpp"
@@ -248,8 +249,8 @@ unsigned int pnmMaxValue(std::istream& input) {
 // unhandled orientations skip rotation
 int exifOrientation(const TinyEXIF::EXIFInfo& exif) { return exif.Orientation >= 1 && exif.Orientation <= 8 ? exif.Orientation : 1; }
 
-// decode image file to 8 bits per sample
-Gray8BufferIO loadImage8(const string& imageFile) {
+// decode image file to 8 bits per sample, the caller applies the orientation
+Gray8BufferIO loadImage8(const string& imageFile, int& orientation) {
     if (imageFile == "-")
         throw std::invalid_argument("Image input requires a file path");
     char header[12]{};
@@ -260,22 +261,28 @@ Gray8BufferIO loadImage8(const string& imageFile) {
     const auto matches = [&](const char* signature, size_t length) { return input.gcount() >= static_cast<std::streamsize>(length) && !std::memcmp(header, signature, length); };
     const bool jpeg = matches("\xff\xd8\xff", 3);
     unsigned int bitsPerValue = 8;
+    orientation = 1;
     Gray8BufferIO image;
-    if (matches("\x89PNG\r\n\x1a\n", 8))
+    if (matches("\x89PNG\r\n\x1a\n", 8)) {
         image.load_png(imageFile.c_str(), &bitsPerValue);
-    else if (matches("II*\0", 4) || matches("MM\0*", 4) || matches("II+\0", 4) || matches("MM\0+", 4))
-        image.load_tiff(imageFile.c_str(), 0, 0, 1, &bitsPerValue);
+        orientation = ImageDecoders::pngOrientation(input);
+    } else if (matches("II*\0", 4) || matches("MM\0*", 4) || matches("II+\0", 4) || matches("MM\0+", 4))
+        image = ImageDecoders::loadTiff(imageFile, orientation);
     else if (header[0] == 'P' && header[1] >= '1' && header[1] <= '6') {
         // CImg keeps only the low byte of 16-bit PNM samples
         checkError(header[1] != '1' && header[1] != '4' && pnmMaxValue(input) > 255, "Unsupported image: 16 bits per sample, only 8-bit images are supported");
         image.load_pnm(imageFile.c_str());
-    } else if (jpeg)
+    } else if (jpeg) {
         image.load_jpeg(imageFile.c_str());
-    else if (matches("BM", 2))
-        image.load_bmp(imageFile.c_str());
-    else if (input.gcount() == 12 && matches("RIFF", 4) && !std::memcmp(header + 8, "WEBP", 4))
+        input.clear();
+        input.seekg(0);
+        orientation = exifOrientation(TinyEXIF::EXIFInfo(input));
+    } else if (matches("BM", 2))
+        image = ImageDecoders::loadBmp(imageFile);
+    else if (input.gcount() == 12 && matches("RIFF", 4) && !std::memcmp(header + 8, "WEBP", 4)) {
         image.load_webp(imageFile.c_str());
-    else
+        orientation = ImageDecoders::webpOrientation(input);
+    } else
         throw std::runtime_error("Unsupported image format: " + imageFile);
     checkError(image.depth() != 1, "Unsupported image depth");
     checkError(bitsPerValue > 8, "Unsupported image: " + std::to_string(bitsPerValue) + " bits per sample, only 8-bit images are supported");
@@ -456,7 +463,8 @@ ImageFileBuffer InternalUtils::loadImage(const string& imageFile, const bool cap
 #if defined(_USE_CUDA_)
     // read JPEG once, nvJPEG decodes on device, fall back to CImg on error
     const std::vector<uint8_t> jpeg = readJpegFile(imageFile);
-    if (!jpeg.empty()) {
+    // nvJPEG converts every color JPEG from YCbCr
+    if (!jpeg.empty() && !ImageDecoders::jpegStoresRgb(jpeg.data(), jpeg.size())) {
         const cudaStream_t stream = CudaStreamManager::getInstance().getComputeStream();
         if (auto decoded = nvjpeg_utils::decode(jpeg.data(), jpeg.size(), stream)) {
             const int orientation = exifOrientation(TinyEXIF::EXIFInfo(jpeg.data(), static_cast<unsigned>(jpeg.size())));
@@ -475,11 +483,9 @@ ImageFileBuffer InternalUtils::loadImage(const string& imageFile, const bool cap
         }
     }
 #endif
-    std::ifstream fileStream(imageFile, std::ifstream::binary);
-    TinyEXIF::EXIFInfo exif(fileStream);
-    auto cimgRgb = loadImage8(imageFile);
+    int orientation = 1;
+    auto cimgRgb = loadImage8(imageFile, orientation);
     const int channels = cimgRgb.spectrum();
-    const int orientation = exifOrientation(exif);
 #if defined(_USE_GPU_)
     // upload kernel orients image and generates preview
     const bool hostImage = channels == 4;

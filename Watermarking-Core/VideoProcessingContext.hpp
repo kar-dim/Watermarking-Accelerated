@@ -1,7 +1,9 @@
 #pragma once
 
 #include "AuxiliaryMux.hpp"
+#include "AvUtil.hpp"
 #include "buffer.hpp"
+#include "Deinterlace.hpp"
 #include "include/WatermarkCore.hpp"
 #include "OutputFile.hpp"
 #include "video_defines.hpp"
@@ -10,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #if defined(_USE_OPENCL_)
@@ -69,6 +72,9 @@ struct VideoSession {
     int64_t nextFramePts = 0;
     // HDR input tonemapped to SDR
     bool isHdr = false;
+    // interlaced frames of the CPU decoders, NVDEC deinterlaces its own
+    video_utils::Deinterlacer deinterlacer;
+    bool reportedInterlacing = false;
     std::unique_ptr<WatermarkBase> watermarkObj;
     // reused software encoder frame buffers, pinned on GPU builds for direct readback
     video_utils::AVBufferPoolPtr encoderFramePool;
@@ -87,6 +93,7 @@ struct VideoSession {
     CudaArray<uint16_t> hdrPlanarScratch;
 #elif defined(_USE_OPENCL_)
     OclArray<uint8_t> hostYScratch;
+    OclArray<uint8_t> progressivePlanes;
 #endif
     // output encoding in embed mode
     OutputFile outputFile; // destroyed after FFmpeg contexts close handles
@@ -95,6 +102,8 @@ struct VideoSession {
     video_utils::AuxiliaryMux auxMux; // audio remux and subtitle transcode
     int outputVideoStreamIndex = -1;
     video_utils::PacketDurations frameDurations;
+    // only for QSV encoders
+    std::optional<video_utils::PresentationOrderDts> presentationOrderDts;
     int64_t lastWrittenVideoDts = AV_NOPTS_VALUE;
     bool reportedDtsRepair = false;
     // newest encoded packet is held back to stretch last packet in decode order to presentation end

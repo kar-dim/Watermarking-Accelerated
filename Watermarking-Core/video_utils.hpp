@@ -30,7 +30,9 @@ inline bool is10bit(const AVCodecContext* codecCtx, const AVStream* st, AVPixelF
            st->codecpar->bits_per_raw_sample > 8;
 }
 // PQ HDR10 or HLG HDR
-inline bool isHDR(const AVCodecContext* codecCtx) { return codecCtx->color_trc == AVCOL_TRC_SMPTE2084 || codecCtx->color_trc == AVCOL_TRC_ARIB_STD_B67; }
+inline bool isHDR(const AVColorTransferCharacteristic transfer) { return transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67; }
+// the stream parameters decide, cuvid overwrites the color fields of its context when it decodes
+inline bool isHDR(const WatermarkCore::VideoSession* s) { return s->isHdr || isHDR(s->videoStream->codecpar->color_trc); }
 
 enum class VideoMode { EMBED, DETECT };
 

@@ -351,6 +351,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="AuxiliaryMux.cpp" />
+    <ClCompile Include="ImageDecoders.cpp" />
     <ClCompile Include="ImagePixels.cpp">
       <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
     </ClCompile>
@@ -360,6 +361,7 @@
       <WholeProgramOptimization>false</WholeProgramOptimization>
       <AdditionalOptions Condition="$(Configuration.StartsWith('EIGEN_'))">%(AdditionalOptions) -fno-lto</AdditionalOptions>
     </ClCompile>
+    <ClCompile Include="Deinterlace.cpp" />
     <ClCompile Include="EncodeOptions.cpp" />
     <ClCompile Include="WatermarkBase.cpp" />
     <ClCompile Include="WatermarkCore.cpp" />
@@ -413,6 +415,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="buffer.hpp" />
+    <ClInclude Include="ImageDecoders.hpp" />
     <ClInclude Include="ImagePixels.hpp" />
     <ClInclude Include="cimg_init.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='OPENCL_Release|x64'">false</ExcludedFromBuild>
@@ -604,6 +607,7 @@
     <ClInclude Include="video_defines.hpp" />
     <ClInclude Include="AuxiliaryMux.hpp" />
     <ClInclude Include="AvUtil.hpp" />
+    <ClInclude Include="Deinterlace.hpp" />
     <ClInclude Include="EncodeOptions.hpp" />
     <ClInclude Include="video_utils.hpp" />
     <ClInclude Include="OclVideoInterop.hpp" />
