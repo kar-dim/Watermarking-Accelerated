@@ -4693,22 +4693,29 @@ TEST_F(WatermarkTest, FramesHiddenByAnMp4EditListStayHidden) {
     });
 }
 
-// the VP8 decoder reports BT.601 for every file, the output tag must come from the source
+// VP8 decoders report BT.601 for every file and NVDEC reports BT.709 for MPEG-4, the output tag must come from the source
 TEST_F(WatermarkTest, ColorMatrixTagFollowsTheSourceStream) {
     session.reset();
     for (const auto& [encoder, transfer, matrix] : {
              std::tuple{"mpeg2video", AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_UNSPECIFIED},
+             std::tuple{"mpeg4",      AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_UNSPECIFIED},
+             std::tuple{"mpeg4",      AVCOL_TRC_UNSPECIFIED, AVCOL_SPC_SMPTE170M  },
+             std::tuple{"mpeg4",      AVCOL_TRC_BT709,       AVCOL_SPC_BT709      },
              std::tuple{"libvpx",     AVCOL_TRC_BT709,       AVCOL_SPC_BT709      },
              std::tuple{"libvpx-vp9", AVCOL_TRC_BT709,       AVCOL_SPC_BT709      },
              std::tuple{"libx264",    AVCOL_TRC_BT709,       AVCOL_SPC_BT709      }
     }) {
         if (!avcodec_find_encoder_by_name(encoder))
             continue;
-        const auto input = tempDir / std::format("tagged-{}.mkv", encoder);
-        writeVideoFixture(input, false, transfer, true, encoder);
+        const std::string name = std::format("{}-{}", encoder, av_color_space_name(matrix));
+        const auto input = tempDir / ("tagged-" + name + ".mkv");
+        writeVideoFixture(input, false, transfer, true, encoder, AV_PIX_FMT_NONE, AVCOL_RANGE_MPEG,
+            {
+                {"colorspace", av_color_space_name(matrix)}
+        });
         ASSERT_EQ(decodeVideoPlanes(input).matrix, matrix);
         forEachBackendDevice([&](const std::string& device) {
-            SCOPED_TRACE(encoder + (" on " + device));
+            SCOPED_TRACE(name + " on " + device);
             auto settings = makeVideoSettings(input.string());
             settings.useHwDecoder = sharesVideoSurfaces();
             settings.watermarkInterval = 50;

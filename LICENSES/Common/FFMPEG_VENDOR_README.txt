@@ -1,10 +1,10 @@
 FFmpeg 64-bit shared Windows build (BtbN FFmpeg-Builds, win64-gpl-shared)
 
-Version: N-130592-g2f9b44c128-20261223
+Version: N-130659-g2e805fa820-20261224
 
 License: GPL v3
 
-Source Code: https://github.com/FFmpeg/FFmpeg/commit/2f9b44c128c0c386325982e55d1fabb22c408c40
+Source Code: https://github.com/FFmpeg/FFmpeg/commit/2e805fa820716a8576a967d7dd919cbc56bd5345
 Build Scripts: https://github.com/BtbN/FFmpeg-Builds
 
 Configuration:
@@ -110,4 +110,4 @@ Configuration:
   --ar=x86_64-w64-mingw32-gcc-ar
   --ranlib=x86_64-w64-mingw32-gcc-ranlib
   --nm=x86_64-w64-mingw32-gcc-nm
-  --extra-version=20261223
+  --extra-version=20261224

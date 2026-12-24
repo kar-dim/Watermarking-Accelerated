@@ -8,7 +8,7 @@ See [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) for redistribution requi
 
 | Component | Files | Description |
 | --- | --- | --- |
-| FFmpeg, including libx264 and libx265 | [GPL text](Common/FFMPEG_LICENSE.txt), [build information](Common/FFMPEG_BUILD.txt), [vendor documentation](Common/FFMPEG_VENDOR_README.txt) | The included BtbN FFmpeg build, commit `2f9b44c128`, reports GPL version 3 or later. Build information includes its configuration and DLL hashes. |
+| FFmpeg, including libx264 and libx265 | [GPL text](Common/FFMPEG_LICENSE.txt), [build information](Common/FFMPEG_BUILD.txt), [vendor documentation](Common/FFMPEG_VENDOR_README.txt) | The included BtbN FFmpeg build, commit `2e805fa820`, reports GPL version 3 or later. Build information includes its configuration and DLL hashes. |
 | libpng | [Header notices](Common/LIBPNG_HEADER_NOTICES.txt) | Copyright and license notices from the vendored headers. |
 | libtiff | [Header notices](Common/LIBTIFF_HEADER_NOTICES.txt) | Copyright and license notices from the vendored headers. |
 | zlib-ng | [Header notice](Common/ZLIB_NG_HEADER_NOTICE.txt) | Copyright and license notice from the vendored headers. |

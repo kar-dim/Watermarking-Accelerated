@@ -1,20 +1,20 @@
 FFmpeg 64-bit shared Windows build (BtbN FFmpeg-Builds, win64-gpl-shared)
 
-Version: N-130592-g2f9b44c128-20261223
+Version: N-130659-g2e805fa820-20261224
 License reported by avcodec_license(): GPL version 3 or later
-Source commit: 2f9b44c128
-Source reference: https://github.com/FFmpeg/FFmpeg/commit/2f9b44c128c0c386325982e55d1fabb22c408c40
+Source commit: 2e805fa820
+Source reference: https://github.com/FFmpeg/FFmpeg/commit/2e805fa820716a8576a967d7dd919cbc56bd5345
 Build scripts: https://github.com/BtbN/FFmpeg-Builds
 
 Configuration reported by avcodec_configuration():
---prefix=/ffbuild/prefix --pkg-config-flags=--static --pkg-config=pkg-config --cross-prefix=x86_64-w64-mingw32- --arch=x86_64 --target-os=mingw32 --enable-gpl --enable-version3 --disable-debug --enable-shared --disable-static --disable-w32threads --enable-pthreads --enable-iconv --enable-zlib --enable-libxml2 --enable-libzimg --enable-libvmaf --disable-libxcb --disable-xlib --enable-fontconfig --enable-libharfbuzz --enable-libfreetype --enable-libfribidi --enable-lcms2 --enable-vulkan --enable-libdav1d --enable-libvorbis --enable-librav1e --enable-librsvg --disable-libpulse --enable-gmp --enable-lzma --enable-liblcevc-dec --enable-opencl --enable-amf --enable-libaom --enable-avisynth --enable-chromaprint --enable-libdavs2 --enable-libdvdread --enable-libdvdnav --disable-libfdk-aac --enable-ffnvcodec --enable-cuda-llvm --enable-frei0r --enable-libgme --enable-libkvazaar --enable-libaribb24 --enable-libaribcaption --enable-libass --enable-libbluray --enable-libcurl --enable-libjxl --enable-libmp3lame --enable-libopus --enable-libplacebo --enable-librist --enable-libssh --enable-libtheora --enable-libvpx --enable-libwebp --enable-libzmq --enable-lv2 --enable-libvpl --enable-openal --enable-liboapv --enable-libopencore-amrnb --enable-libopencore-amrwb --enable-libopenh264 --enable-libopenjpeg --enable-libopenmpt --enable-librubberband --enable-schannel --enable-sdl2 --enable-libsnappy --enable-libsoxr --enable-libsrt --enable-libsvtav1 --enable-libtwolame --enable-libuavs3d --disable-libdrm --enable-vaapi --enable-vapoursynth --enable-libvidstab --enable-libvvenc --disable-whisper --enable-libx264 --enable-libx265 --enable-libxavs2 --enable-libxvid --disable-libzvbi --extra-cflags=-DLIBTWOLAME_STATIC --extra-cxxflags= --extra-libs=-lgomp --extra-ldflags=-pthread --extra-ldexeflags= --cc=x86_64-w64-mingw32-gcc --cxx=x86_64-w64-mingw32-g++ --ar=x86_64-w64-mingw32-gcc-ar --ranlib=x86_64-w64-mingw32-gcc-ranlib --nm=x86_64-w64-mingw32-gcc-nm --extra-version=20261223
+--prefix=/ffbuild/prefix --pkg-config-flags=--static --pkg-config=pkg-config --cross-prefix=x86_64-w64-mingw32- --arch=x86_64 --target-os=mingw32 --enable-gpl --enable-version3 --disable-debug --enable-shared --disable-static --disable-w32threads --enable-pthreads --enable-iconv --enable-zlib --enable-libxml2 --enable-libzimg --enable-libvmaf --disable-libxcb --disable-xlib --enable-fontconfig --enable-libharfbuzz --enable-libfreetype --enable-libfribidi --enable-lcms2 --enable-vulkan --enable-libdav1d --enable-libvorbis --enable-librav1e --enable-librsvg --disable-libpulse --enable-gmp --enable-lzma --enable-liblcevc-dec --enable-opencl --enable-amf --enable-libaom --enable-avisynth --enable-chromaprint --enable-libdavs2 --enable-libdvdread --enable-libdvdnav --disable-libfdk-aac --enable-ffnvcodec --enable-cuda-llvm --enable-frei0r --enable-libgme --enable-libkvazaar --enable-libaribb24 --enable-libaribcaption --enable-libass --enable-libbluray --enable-libcurl --enable-libjxl --enable-libmp3lame --enable-libopus --enable-libplacebo --enable-librist --enable-libssh --enable-libtheora --enable-libvpx --enable-libwebp --enable-libzmq --enable-lv2 --enable-libvpl --enable-openal --enable-liboapv --enable-libopencore-amrnb --enable-libopencore-amrwb --enable-libopenh264 --enable-libopenjpeg --enable-libopenmpt --enable-librubberband --enable-schannel --enable-sdl2 --enable-libsnappy --enable-libsoxr --enable-libsrt --enable-libsvtav1 --enable-libtwolame --enable-libuavs3d --disable-libdrm --enable-vaapi --enable-vapoursynth --enable-libvidstab --enable-libvvenc --disable-whisper --enable-libx264 --enable-libx265 --enable-libxavs2 --enable-libxvid --disable-libzvbi --extra-cflags=-DLIBTWOLAME_STATIC --extra-cxxflags= --extra-libs=-lgomp --extra-ldflags=-pthread --extra-ldexeflags= --cc=x86_64-w64-mingw32-gcc --cxx=x86_64-w64-mingw32-g++ --ar=x86_64-w64-mingw32-gcc-ar --ranlib=x86_64-w64-mingw32-gcc-ranlib --nm=x86_64-w64-mingw32-gcc-nm --extra-version=20261224
 
 Vendored DLL SHA-256 hashes:
-avcodec-63.dll  7f8fc7399b25403c699009a111edd8013046341ec3e197ad3bfc899197d5333d
-avfilter-12.dll  ab3cff221201234ca33bce040ad0f2abf3f498c087c78715913c46c454b29b05
-avformat-63.dll  041767f443a70a91f3784dc21592b4224ebfe5eccaae36c53017cfaad97e3864
-avutil-61.dll  b5983de815dc40c8158f34d909d5dd911b3968d224668f5b3270b54601615e28
-swresample-7.dll  0fa6d3832fcb5ca42c48fb9cd642ea5abd2467a1535b02e6403472d0f15d9f7f
-swscale-10.dll  3f5450dd7216e437d225e1e0e4807bfc0a0250896bfffe171a81aaeb68ef7897
+avcodec-63.dll  5d4ff51fcc0cfb3217cb3a037ade8f8647281667aedf90217969eb18541fbff1
+avfilter-12.dll  a152831b361e46893ff2f94992b0f6de0a4031d351cad7d75e7aa585d5e08745
+avformat-63.dll  76574c2b6c5edf627664c15d616c991b971c6479f956f7ba457ff5c25a02fa94
+avutil-61.dll  56bb611bd312ef22dbc7c66ba52f8cd39bc5bb1bc028e5d224167035372a1f21
+swresample-7.dll  3f2edc9bf2b1addfae1c13b88afd1ce2b6d9746924e2f02cb41ef940aac2d341
+swscale-10.dll  7e5199ae255b32e7a2b8daad19f269284265de178c6599ddc313025a67f589e5
 
 Redistribution requires exact matching FFmpeg/dependency source, patches, build scripts and all embedded component notices. See ../README.md.
