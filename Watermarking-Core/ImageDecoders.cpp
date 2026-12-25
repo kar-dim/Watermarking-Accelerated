@@ -187,10 +187,11 @@ bool readJpeg(JpegReader& reader, std::FILE* file, Gray8BufferIO& image) {
     InternalUtils::checkImageDimensions(info.image_height, info.image_width);
     jpeg_start_decompress(&info);
     image.assign(info.output_width, info.output_height, 1, info.output_components);
-    reader.row.resize(static_cast<size_t>(info.output_width) * info.output_components);
+    // libjpeg-turbo writes aligned rows OVER the cache, let's start one byte later to keep them cached (for splitRow)
+    reader.row.resize((static_cast<size_t>(info.output_width) * info.output_components) + 1);
     while (info.output_scanline < info.output_height) {
         const JDIMENSION y = info.output_scanline;
-        JSAMPROW row = reader.row.data();
+        JSAMPROW row = reader.row.data() + 1;
         jpeg_read_scanlines(&info, &row, 1);
         splitRow(row, y, image);
     }
