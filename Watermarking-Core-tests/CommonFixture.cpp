@@ -590,6 +590,35 @@ std::vector<uint8_t> bmpFile(const int width, const int height, const int bits, 
 }
 
 // RGB pixels as they are loaded, before any watermark
+// 8-bit RGB PNG, optionally with the first pixel's color as the transparent one
+std::vector<uint8_t> pngFile(const std::vector<uint8_t>& rgb, const int width, const int height, const bool interlaced, const bool transparent) {
+    std::vector<uint8_t> bytes;
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_infop info = png_create_info_struct(png);
+    png_set_write_fn(
+        png, &bytes,
+        [](png_structp writer, png_bytep data, const png_size_t size) {
+            auto& output = *static_cast<std::vector<uint8_t>*>(png_get_io_ptr(writer));
+            output.insert(output.end(), data, data + size);
+        },
+        nullptr);
+    png_set_IHDR(png, info, width, height, 8, PNG_COLOR_TYPE_RGB, interlaced ? PNG_INTERLACE_ADAM7 : PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_color_16 color{};
+    color.red = rgb[0];
+    color.green = rgb[1];
+    color.blue = rgb[2];
+    if (transparent)
+        png_set_tRNS(png, info, nullptr, 0, &color);
+    std::vector<png_bytep> rows;
+    for (int y = 0; y < height; ++y)
+        rows.push_back(const_cast<png_bytep>(rgb.data()) + static_cast<size_t>(y) * width * 3);
+    png_write_info(png, info);
+    png_write_image(png, rows.data());
+    png_write_end(png, info);
+    png_destroy_write_struct(&png, &info);
+    return bytes;
+}
+
 OriginalPixelData loadedPixels(const fs::path& path) {
     ImageHandle image = createImageSession(defaultPassword, defaultP, defaultPsnr);
     loadImage(image.get(), path.string(), true);
@@ -2782,6 +2811,177 @@ TEST_F(WatermarkTest, PngTiffAndWebpOrientationsLoadUpright) {
         writeBytes(webp, riff);
         expectLoads(webp, displayed, width, height);
     }
+}
+
+TEST_F(WatermarkTest, LoadsInterlacedAndTransparentPngs) {
+    constexpr int width = 37, height = 29;
+    const std::vector<uint8_t> rgb = jpegTestPattern(width, height, 3);
+    std::vector<uint8_t> rgba;
+    for (size_t pixel = 0; pixel < rgb.size(); pixel += 3) {
+        append(rgba, {rgb.begin() + static_cast<ptrdiff_t>(pixel), rgb.begin() + static_cast<ptrdiff_t>(pixel) + 3});
+        // the first color of the pattern is the transparent one
+        rgba.push_back(std::equal(rgb.begin(), rgb.begin() + 3, rgb.begin() + static_cast<ptrdiff_t>(pixel)) ? 0 : 255);
+    }
+    const fs::path path = tempDir / "image.png";
+    for (const bool interlaced : {false, true})
+        for (const bool transparent : {false, true}) {
+            SCOPED_TRACE(std::format("interlaced {} transparent {}", interlaced, transparent));
+            writeBytes(path, pngFile(rgb, width, height, interlaced, transparent));
+            const OriginalPixelData loaded = loadedPixels(path);
+            ASSERT_EQ(loaded.width, width);
+            ASSERT_EQ(loaded.height, height);
+            ASSERT_EQ(loaded.channels, transparent ? 4 : 3);
+            EXPECT_TRUE(loaded.pixels == (transparent ? rgba : rgb));
+        }
+    std::vector<uint8_t> damaged = pngFile(rgb, width, height, true, false);
+    damaged.resize(damaged.size() / 2);
+    writeBytes(path, damaged);
+    EXPECT_THROW(loadedPixels(path), std::runtime_error);
+}
+
+// the files are tiny, their headers describe images of many GB
+TEST_F(WatermarkTest, RejectsHugeImageHeadersBeforeDecoding) {
+    const std::vector<uint8_t> rgb = jpegTestPattern(16, 16, 3);
+    const fs::path png = tempDir / "huge.png";
+    std::vector<uint8_t> bytes = pngFile(rgb, 16, 16, false, false);
+    // width and height of IHDR, then its CRC
+    for (const size_t offset : {size_t{16}, size_t{20}})
+        std::copy_n(std::array<uint8_t, 4>{0, 0x0F, 0x42, 0x40}.begin(), 4, bytes.begin() + static_cast<ptrdiff_t>(offset));
+    const uLong crc = crc32(0, bytes.data() + 12, 17);
+    for (int byte = 0; byte < 4; ++byte)
+        bytes[29 + static_cast<size_t>(byte)] = static_cast<uint8_t>(crc >> (24 - (8 * byte)));
+    writeBytes(png, bytes);
+    EXPECT_THROW(loadedPixels(png), std::length_error);
+
+    const fs::path jpeg = tempDir / "huge.jpg";
+    for (const bool progressive : {false, true}) {
+        writeJpeg(jpeg, rgb, 16, 16, 3, 1, progressive);
+        bytes = readBytes(jpeg);
+        const std::array<uint8_t, 2> frameMarker{0xFF, static_cast<uint8_t>(progressive ? 0xC2 : 0xC0)};
+        const auto frame = std::ranges::search(bytes, frameMarker).begin();
+        ASSERT_NE(frame, bytes.end());
+        std::fill_n(frame + 5, 4, uint8_t{0xF0});
+        writeBytes(jpeg, bytes);
+        EXPECT_THROW(loadedPixels(jpeg), std::length_error) << "progressive " << progressive;
+    }
+
+    const fs::path ppm = tempDir / "short.ppm";
+    const std::string header = "P6\n16 16\n255\n";
+    bytes.assign(header.begin(), header.end());
+    append(bytes, rgb);
+    writeBytes(ppm, bytes);
+    expectLoads(ppm, rgb, 16, 16);
+    bytes.pop_back();
+    writeBytes(ppm, bytes);
+    EXPECT_THROW(loadedPixels(ppm), std::runtime_error);
+}
+
+TEST_F(WatermarkTest, StopsJpegsWithEndlessScans) {
+    const fs::path path = tempDir / "scans.jpg";
+    writeJpeg(path, jpegTestPattern(64, 64, 1), 64, 64, 1, 1, true);
+    const std::vector<uint8_t> valid = readBytes(path);
+    // the last scan, repeated before the end marker
+    const std::array<uint8_t, 2> scanMarker{0xFF, 0xDA};
+    const auto lastScan = std::ranges::find_end(valid, scanMarker).begin();
+    ASSERT_NE(lastScan, valid.end());
+    std::vector<uint8_t> bytes(valid.begin(), valid.end() - 2);
+    for (int scan = 0; scan < 200; ++scan)
+        bytes.insert(bytes.end(), lastScan, valid.end() - 2);
+    append(bytes, {0xFF, 0xD9});
+    writeBytes(path, bytes);
+    EXPECT_THROW(loadedPixels(path), std::runtime_error);
+}
+
+// nvJPEG never returns if it decodes this file
+TEST_F(WatermarkTest, LoadsJpegsWithInvalidHuffmanSymbols) {
+    constexpr int width = 331, height = 217;
+    const fs::path path = tempDir / "huffman.jpg";
+    writeJpeg(path, jpegTestPattern(width, height, 3), width, height, 3, 2, false);
+    std::vector<uint8_t> bytes = readBytes(path);
+    // first luma AC table, its first symbol follows 16 code counts
+    const std::array<uint8_t, 5> acTable{0xFF, 0xC4, 0x00, 0xB5, 0x10};
+    const auto table = std::ranges::search(bytes, acTable).begin();
+    ASSERT_NE(table, bytes.end());
+    *(table + 21) = 0xFF;
+    writeBytes(path, bytes);
+#if defined(_USE_CUDA_)
+    ASSERT_FALSE(decodesWithNvJpeg(path));
+#endif
+    const OriginalPixelData loaded = loadedPixels(path);
+    EXPECT_EQ(loaded.width, width);
+    EXPECT_EQ(loaded.height, height);
+}
+
+TEST_F(WatermarkTest, IgnoresDamagedExifOffsets) {
+    constexpr int width = 32, height = 24;
+    const std::vector<uint8_t> gray(static_cast<size_t>(width) * height, 90);
+    const fs::path path = tempDir / "exif.jpg";
+    writeOrientedJpeg(path, gray, width, height, 1, 1);
+    const std::vector<uint8_t> valid = readBytes(path);
+    const std::array<uint8_t, 4> tag{0x12, 0x01, 3, 0};
+    const auto entry = std::ranges::search(valid, tag).begin() - valid.begin();
+    ASSERT_LT(entry, static_cast<ptrdiff_t>(valid.size()));
+    struct Damage {
+        const char* name;
+        uint16_t tag;
+        uint16_t type;
+        uint32_t count;
+        uint32_t offset;
+    };
+    constexpr Damage damages[] = {
+        {"camera maker",     0x010F, 2, 64,         0xFFFFFFF0},
+        {"long text",        0x010F, 2, 0xFFFFFFF0, 16        },
+        {"resolution",       0x011A, 5, 1,          0xFFFFFFF8},
+        {"camera directory", 0x8769, 4, 1,          0xFFFFFFF0},
+        {"GPS directory",    0x8825, 4, 1,          0xFFFFFFF0},
+        {"past the end",     0x8825, 4, 1,          0x00100000}
+    };
+    for (const Damage& damage : damages) {
+        std::vector<uint8_t> field;
+        append16(field, damage.tag);
+        append16(field, damage.type);
+        append32(field, damage.count);
+        append32(field, damage.offset);
+        std::vector<uint8_t> bytes = valid;
+        std::ranges::copy(field, bytes.begin() + entry);
+        writeBytes(path, bytes);
+        const OriginalPixelData loaded = loadedPixels(path);
+        EXPECT_EQ(loaded.width, width) << damage.name;
+        EXPECT_EQ(loaded.height, height) << damage.name;
+    }
+}
+
+TEST_F(WatermarkTest, RejectsPlaylistsAndHugeVideoFrames) {
+    const auto openError = [](const fs::path& path) -> std::string {
+        try {
+            initVideo(makeVideoSettings(path.string()));
+        } catch (const std::exception& error) { return error.what(); }
+        return {};
+    };
+    const std::string video = shortVideoFixture().generic_string();
+    const std::string playlists[] = {
+        "ffconcat version 1.0\nfile '" + video + "'\n",
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n" + video + "\n#EXT-X-ENDLIST\n",
+        "v=0\no=- 0 0 IN IP4 127.0.0.1\ns=x\nc=IN IP4 127.0.0.1\nt=0 0\nm=video 5004 RTP/AVP 96\na=rtpmap:96 H264/90000\n",
+    };
+    for (const std::string& text : playlists) {
+        // a wrong extension does not hide the format
+        for (const char* name : {"list.mkv", "list.m3u8"}) {
+            const fs::path path = tempDir / name;
+            writeBytes(path, {text.begin(), text.end()});
+            const std::string error = openError(path);
+            EXPECT_FALSE(error.empty()) << text;
+            if (path.extension() == ".mkv" && !text.starts_with("#EXTM3U"))
+                EXPECT_NE(error.find("playlist or a script"), std::string::npos) << error;
+        }
+    }
+    EXPECT_EQ(openError(shortVideoFixture()), "");
+
+    // uncompressed grayscale header, no frame data needed
+    const std::string header = "YUV4MPEG2 W16384 H8192 F25:1 Ip A1:1 Cmono\nFRAME\n";
+    const fs::path path = tempDir / "huge.y4m";
+    writeBytes(path, {header.begin(), header.end()});
+    EXPECT_NE(openError(path).find("67 megapixels"), std::string::npos) << openError(path);
 }
 
 TEST_F(WatermarkTest, RejectsCmykJpeg) {
@@ -6320,7 +6520,8 @@ TEST(VideoObserverTest, LibavWorkerLogsFollowCodecOwnersAcrossScopes) {
                 av_log(workerCodec.get(), AV_LOG_WARNING, "first fragment");
                 av_log(secondCodec.get(), AV_LOG_WARNING, "second message\n");
                 av_log(workerCodec.get(), AV_LOG_WARNING, "first tail\n");
-                av_log(&child, AV_LOG_WARNING, "first child context\n");
+                // text of a file with terminal escape codes
+                av_log(&child, AV_LOG_WARNING, "first \x1b[2Jchild context\n");
             });
             worker.join();
             av_log(firstCodec.get(), AV_LOG_ERROR, "first context wins over thread scope\n");
@@ -6338,7 +6539,7 @@ TEST(VideoObserverTest, LibavWorkerLogsFollowCodecOwnersAcrossScopes) {
     ASSERT_EQ(first.lines.size(), 6u);
     EXPECT_TRUE(contains(first.lines, "first fragment"));
     EXPECT_TRUE(contains(first.lines, "first tail"));
-    EXPECT_TRUE(contains(first.lines, "first child context"));
+    EXPECT_TRUE(contains(first.lines, "first [2Jchild context"));
     EXPECT_TRUE(contains(first.lines, "first context wins"));
     EXPECT_TRUE(contains(first.lines, "first encoder thread"));
     EXPECT_TRUE(contains(first.lines, "first long " + std::string(2048, 'x') + " 42"));

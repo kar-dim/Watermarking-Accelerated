@@ -143,6 +143,9 @@ public:
 	bool IsFloat() const { return format == 11; }
 	bool IsUndefined() const { return format == 7; }
 
+	// 64-bit offsets, 32-bit sums of file values can wrap around
+	bool IsInside(uint64_t offset, uint64_t size) const { return offset + size <= len; }
+
 	std::string FetchString() const {
 		return parseString(buf, length, GetData(), tiff_header_start, len, alignIntel);
 	}
@@ -165,7 +168,7 @@ public:
 		return true;
 	}
 	bool Fetch(uint16_t& val, uint32_t idx) const {
-		if (!IsShort() || length <= idx)
+		if (!IsShort() || length <= idx || !IsInside(uint64_t(GetSubIFD()) + uint64_t(idx)*2, 2))
 			return false;
 		val = parse16(buf + GetSubIFD() + idx*2, alignIntel);
 		return true;
@@ -183,13 +186,13 @@ public:
 		return true;
 	}
 	bool Fetch(double& val) const {
-		if (!IsRational() || length == 0)
+		if (!IsRational() || length == 0 || !IsInside(GetSubIFD(), 8))
 			return false;
 		val = parseRational(buf + GetSubIFD(), alignIntel, IsSRational());
 		return true;
 	}
 	bool Fetch(double& val, uint32_t idx) const {
-		if (!IsRational() || length <= idx)
+		if (!IsRational() || length <= idx || !IsInside(uint64_t(GetSubIFD()) + uint64_t(idx)*8, 8))
 			return false;
 		val = parseRational(buf + GetSubIFD() + idx*8, alignIntel, IsSRational());
 		return true;
@@ -257,7 +260,7 @@ public:
 			if (value[num_components-1] == '\0')
 				value.resize(num_components-1);
 		} else
-		if (base+data+num_components <= len) {
+		if (uint64_t(base)+data+num_components <= len) {
 			const char* const sz((const char*)buf+base+data);
 			unsigned num(0);
 			while (num < num_components && sz[num] != '\0')
@@ -572,10 +575,10 @@ void EXIFInfo::parseIFDExif(EntryParser& parser) {
 void EXIFInfo::parseIFDMakerNote(EntryParser& parser) {
 	const unsigned startOff = parser.GetOffset();
 	const uint32_t off = parser.GetSubIFD();
-	if (0 != strcasecmp(Make.c_str(), "DJI"))
+	if (0 != strcasecmp(Make.c_str(), "DJI") || !parser.IsInside(off, 2))
 		return;
 	int num_entries = EntryParser::parse16(parser.GetBuffer()+off, parser.IsIntelAligned());
-	if (uint32_t(2 + 12 * num_entries) > parser.GetLength())
+	if (num_entries == 0 || uint32_t(2 + 12 * num_entries) > parser.GetLength() || !parser.IsInside(off, 2 + 12 * num_entries))
 		return;
 	parser.Init(off+2);
 	parser.ParseTag();
@@ -666,7 +669,7 @@ void EXIFInfo::parseIFDGPS(EntryParser& parser) {
 	case 7:
 		// GPS timestamp
 		if (parser.IsRational() && parser.GetLength() == 3) {
-			double h,m,s;
+			double h = 0, m = 0, s = 0;
 			parser.Fetch(h, 0);
 			parser.Fetch(m, 1);
 			parser.Fetch(s, 2);
@@ -926,7 +929,7 @@ int EXIFInfo::parseFromEXIFSegment(const uint8_t* buf, unsigned len) {
 	// there. Note that it's possible that the EXIF SubIFD doesn't exist.
 	// The EXIF SubIFD contains most of the interesting information that a
 	// typical user might want.
-	if (exif_sub_ifd_offset + 4 <= len) {
+	if (parser.IsInside(exif_sub_ifd_offset, 4)) {
 		offs = exif_sub_ifd_offset;
 		num_entries = EntryParser::parse16(buf + offs, alignIntel);
 		if (offs + 2 + 12 * num_entries > len)
@@ -940,7 +943,7 @@ int EXIFInfo::parseFromEXIFSegment(const uint8_t* buf, unsigned len) {
 
 	// Jump to the GPS SubIFD if it exists and parse all the information
 	// there. Note that it's possible that the GPS SubIFD doesn't exist.
-	if (gps_sub_ifd_offset + 4 <= len) {
+	if (parser.IsInside(gps_sub_ifd_offset, 4)) {
 		offs = gps_sub_ifd_offset;
 		num_entries = EntryParser::parse16(buf + offs, alignIntel);
 		if (offs + 2 + 12 * num_entries > len)

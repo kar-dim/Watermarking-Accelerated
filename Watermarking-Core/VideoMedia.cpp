@@ -2,11 +2,11 @@
 #include "include/WatermarkCore.hpp"
 #include "include/Utf8Path.hpp"
 #include "video_defines.hpp"
+#include "video_utils.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
-#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include "VideoObserver.hpp"
@@ -16,16 +16,53 @@ extern "C" {
 #include "libavcodec/codec_par.h"
 #include "libavformat/avformat.h"
 #include "libavformat/avio.h"
+#include "libavutil/avstring.h"
 #include "libavutil/avutil.h"
+#include "libavutil/dict.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/rational.h"
 }
 
 /*!
- * \brief Source video details and supported output container validation
+ * \brief Safe opening of source videos, their details and supported output container validation
  * \author Dimitris Karatzas
  */
+
+namespace video_utils {
+namespace {
+// playlists, session descriptions and scripts
+constexpr const char* linkingFormats = "hls,dash,concat,imf,sdp,rtsp,rtp,sap,avisynth,vapoursynth";
+
+// libav consumes the dictionary on every open
+OptionDict localFileOptions() {
+    OptionDict options;
+    checkAv(av_dict_set(options.ptr(), "protocol_whitelist", "file", 0), "Prepare media options");
+    return options;
+}
+} // namespace
+
+int openMediaFile(AVFormatContextPtr& input, const std::string& path, const AVIOInterruptCB& interrupt) {
+    AVIOContext* file = nullptr;
+    OptionDict probeOptions = localFileOptions();
+    const int opened = avio_open2(&file, path.c_str(), AVIO_FLAG_READ, &interrupt, probeOptions.ptr());
+    if (opened < 0)
+        return opened;
+    const AVInputFormat* format = nullptr;
+    const int score = av_probe_input_buffer2(file, &format, path.c_str(), nullptr, 0, 0);
+    avio_closep(&file);
+    if (score < 0)
+        return score;
+    checkMediaError(av_match_name(format->name, linkingFormats) != 0, "The file is a playlist or a script that opens other files, choose the video file itself: " + path);
+    AVFormatContext* context = checkedAlloc(avformat_alloc_context());
+    context->interrupt_callback = interrupt;
+    OptionDict options = localFileOptions();
+    // frees the context on failure
+    const int status = avformat_open_input(&context, path.c_str(), format, options.ptr());
+    input.reset(context);
+    return status;
+}
+} // namespace video_utils
 
 namespace WatermarkCore {
 namespace {
@@ -46,12 +83,8 @@ void validateVideoOutputPath(const std::string& path) {
 
 VideoSourceInfo probeVideoSource(const std::string& path, std::stop_token stop) {
     checkProbeCancelled(stop);
-    AVFormatContext* rawInput = avformat_alloc_context();
-    if (!rawInput)
-        throw std::runtime_error("Could not allocate the video probe");
-    rawInput->interrupt_callback = {interruptProbe, &stop};
-    const int opened = avformat_open_input(&rawInput, path.c_str(), nullptr, nullptr);
-    video_utils::AVFormatContextPtr input(rawInput);
+    video_utils::AVFormatContextPtr input;
+    const int opened = video_utils::openMediaFile(input, path, {interruptProbe, &stop});
     checkProbeCancelled(stop);
     video_utils::checkAv(opened, "Could not open the video for inspection");
     const int inspected = avformat_find_stream_info(input.get(), nullptr);

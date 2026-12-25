@@ -2,12 +2,14 @@
 #include "CudaCheck.hpp"
 #include "nvjpeg_utils.hpp"
 #include "utils.hpp"
+#include <algorithm>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <nvjpeg.h>
 #include <optional>
 #include <unordered_map>
@@ -47,6 +49,39 @@ constexpr unsigned int kHandleFlags = NVJPEG_FLAGS_UPSAMPLING_WITH_INTERPOLATION
 constexpr int kMaxEncoders = 1;
 
 bool succeeded(const nvjpegStatus_t status) { return status == NVJPEG_STATUS_SUCCESS; }
+
+// nvJPEG can loop forever on the GPU if a Huffman table has symbols that the JPEG standard does not allow
+bool hasStandardHuffmanTables(const uint8_t* jpeg, const size_t length) {
+    constexpr size_t tableHeaderBytes = 17;
+    const uint8_t* const end = jpeg + length;
+    const uint8_t* position = jpeg + 2;
+    while ((position = std::find(position, end, uint8_t{0xFF})) != end && ++position != end) {
+        const uint8_t marker = *position;
+        // stuffed, fill, restart and other bytes without a segment
+        if (marker == 0xFF || marker <= 0x01 || (marker >= 0xD0 && marker <= 0xD9))
+            continue;
+        const uint8_t* const segment = position + 1;
+        const size_t segmentBytes = end - segment < 2 ? 0 : (static_cast<size_t>(segment[0]) << 8) | segment[1];
+        if (segmentBytes < 2 || segmentBytes > static_cast<size_t>(end - segment))
+            return false;
+        position = segment + segmentBytes;
+        if (marker != 0xC4)
+            continue;
+        for (const uint8_t* table = segment + 2; table != position;) {
+            if (static_cast<size_t>(position - table) < tableHeaderBytes)
+                return false;
+            const uint8_t* const symbols = table + tableHeaderBytes;
+            const size_t symbolCount = std::accumulate(table + 1, symbols, size_t{0});
+            if (symbolCount > static_cast<size_t>(position - symbols))
+                return false;
+            const bool dcTable = *table < 0x10;
+            if (std::any_of(symbols, symbols + symbolCount, [&](const uint8_t symbol) { return dcTable ? symbol > 11 : (symbol & 0x0F) > 10; }))
+                return false;
+            table = symbols + symbolCount;
+        }
+    }
+    return true;
+}
 
 template <typename Owner, typename Create>
 bool create(Owner& owner, Create&& createObject) {
@@ -302,7 +337,7 @@ void nvjpeg_utils::releaseIdleCodec(const int device) { Codecs::releaseIdle(devi
 
 std::optional<CudaArray<uint8_t>> nvjpeg_utils::decode(const uint8_t* jpeg, const size_t length, cudaStream_t computeStream) {
     const auto codec = Codecs::current();
-    if (!codec)
+    if (!codec || !hasStandardHuffmanTables(jpeg, length))
         return std::nullopt;
     auto worker = codec->decoders.acquire(codec->handle.get());
     if (!worker)
@@ -313,7 +348,7 @@ std::optional<CudaArray<uint8_t>> nvjpeg_utils::decode(const uint8_t* jpeg, cons
     if (!succeeded(nvjpegJpegStreamParse(handle, jpeg, length, 0, 0, jpegStream)) || !succeeded(nvjpegJpegStreamGetComponentsNum(jpegStream, &components)) ||
         !succeeded(nvjpegJpegStreamGetFrameDimensions(jpegStream, &width, &height)) || !succeeded(nvjpegJpegStreamGetSamplePrecision(jpegStream, &precision)))
         return std::nullopt;
-    // not supported, those will fallback to CImg
+    // not supported, those will fallback to libjpeg
     if ((components != 1 && components != 3) || precision != 8)
         return std::nullopt;
     InternalUtils::checkImageDimensions(height, width);

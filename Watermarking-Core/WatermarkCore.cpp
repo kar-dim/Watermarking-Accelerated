@@ -896,11 +896,7 @@ static VideoHandle openVideo(const VideoSettings& settings) {
     session->deviceIndex = getCurrentDeviceIndex();
 #endif
     reportProgress(session.get(), VideoState::Setup);
-    AVFormatContext* rawInputCtx = avformat_alloc_context();
-    checkError(!rawInputCtx, "Failed to allocate video input");
-    rawInputCtx->interrupt_callback = {interruptVideo, session.get()};
-    const int openResult = avformat_open_input(&rawInputCtx, settings.videoFile.c_str(), nullptr, nullptr);
-    session->inputFormatCtx.reset(rawInputCtx);
+    const int openResult = openMediaFile(session->inputFormatCtx, settings.videoFile, {interruptVideo, session.get()});
     checkCancelled(session.get());
     checkError(openResult < 0, "Failed to open video");
     video_utils::checkAv(avformat_find_stream_info(session->inputFormatCtx.get(), nullptr), "Failed to read stream info");

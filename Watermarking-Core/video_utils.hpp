@@ -9,6 +9,7 @@ extern "C" {
 #include "libavcodec/avcodec.h"
 #include "libavcodec/codec_par.h"
 #include "libavformat/avformat.h"
+#include "libavformat/avio.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/pixfmt.h"
 }
@@ -37,6 +38,8 @@ inline bool isHDR(const WatermarkCore::VideoSession* s) { return s->isHdr || isH
 enum class VideoMode { EMBED, DETECT };
 
 AVCodecContextPtr openDecoder(WatermarkCore::VideoSession* session);
+// opens one local file, returns a libav status and throws if the file links to other files
+int openMediaFile(AVFormatContextPtr& input, const std::string& path, const AVIOInterruptCB& interrupt);
 int findVideoStream(const AVFormatContext* inputFormatCtx);
 bool initFilterGraph(WatermarkCore::VideoSession* s);
 int videoDispatcher(WatermarkCore::VideoSession* s, VideoMode op, bool needsFilter = false);

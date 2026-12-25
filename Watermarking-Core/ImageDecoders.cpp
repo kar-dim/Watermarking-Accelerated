@@ -6,11 +6,14 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <csetjmp>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <immintrin.h>
 #include <istream>
 #include <limits>
 #include <memory>
@@ -18,11 +21,13 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <jpeglib.h>
+#include <png.h>
 #include <tiffio.h>
 #include <zlib.h>
 
 /*!
- *  \brief  BMP, TIFF and EXIF orientation readers
+ *  \brief  PNG, JPEG, BMP, TIFF and EXIF orientation readers
  *  \author Dimitris Karatzas
  */
 
@@ -35,6 +40,163 @@ uint32_t le32(const uint8_t* bytes) { return le16(bytes) | (static_cast<uint32_t
 uint32_t be32(const uint8_t* bytes) { return (static_cast<uint32_t>(bytes[0]) << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]; }
 
 bool readBytes(std::istream& file, uint8_t* destination, const size_t size) { return static_cast<bool>(file.read(reinterpret_cast<char*>(destination), static_cast<std::streamsize>(size))); }
+
+void checkSampleBits(const int bits) { checkError(bits > 8, "Unsupported image: " + std::to_string(bits) + " bits per sample, only 8-bit images are supported"); }
+
+// 16 RGB pixels at a time, MSVC does not vectorize the scalar loop
+size_t splitRgbBlocks(const uint8_t* row, uint8_t* output, const size_t planeBytes, const size_t width) {
+    const __m128i planeOrder = _mm_setr_epi8(0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11, -1, -1, -1, -1);
+    size_t x = 0;
+    // the last load reads 4 bytes after its 4 pixels
+    for (; x + 18 <= width; x += 16) {
+        const auto fourPixels = [&](const size_t first) { return _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row + (3 * (x + first)))), planeOrder); };
+        const __m128i pixels0 = fourPixels(0), pixels4 = fourPixels(4), pixels8 = fourPixels(8), pixels12 = fourPixels(12);
+        const __m128i redGreenLow = _mm_unpacklo_epi32(pixels0, pixels4), redGreenHigh = _mm_unpacklo_epi32(pixels8, pixels12);
+        const __m128i blue = _mm_unpacklo_epi64(_mm_unpackhi_epi32(pixels0, pixels4), _mm_unpackhi_epi32(pixels8, pixels12));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output + x), _mm_unpacklo_epi64(redGreenLow, redGreenHigh));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output + planeBytes + x), _mm_unpackhi_epi64(redGreenLow, redGreenHigh));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output + (2 * planeBytes) + x), blue);
+    }
+    return x;
+}
+
+template <size_t Channels>
+void splitSamples(const uint8_t* row, uint8_t* output, const size_t planeBytes, const size_t width) {
+    size_t x = 0;
+    if constexpr (Channels == 3)
+        x = splitRgbBlocks(row, output, planeBytes, width);
+    for (; x < width; ++x)
+        for (size_t channel = 0; channel < Channels; ++channel)
+            output[(channel * planeBytes) + x] = row[(x * Channels) + channel];
+}
+
+// interleaved samples of row "y" into the planes of the image
+void splitRow(const uint8_t* row, const uint32_t y, Gray8BufferIO& image) {
+    const size_t width = image.width();
+    const size_t planeBytes = width * image.height();
+    uint8_t* const output = image.data(0, y);
+    switch (image.spectrum()) {
+    case 1: std::copy_n(row, width, output); break;
+    case 2: splitSamples<2>(row, output, planeBytes, width); break;
+    case 3: splitSamples<3>(row, output, planeBytes, width); break;
+    default: splitSamples<4>(row, output, planeBytes, width); break;
+    }
+}
+
+void readPngBytes(png_structp png, png_bytep destination, const png_size_t size) {
+    if (!readBytes(*static_cast<std::istream*>(png_get_io_ptr(png)), destination, size))
+        png_error(png, "the file is incomplete");
+}
+
+void failPng(png_structp png, png_const_charp message) {
+    *static_cast<string*>(png_get_error_ptr(png)) = message;
+    png_longjmp(png, 1);
+}
+void ignorePngWarning(png_structp, png_const_charp) {}
+
+struct PngReader {
+    string message;
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, &message, failPng, ignorePngWarning);
+    png_infop info = png ? png_create_info_struct(png) : nullptr;
+    std::vector<uint8_t> rows;
+
+    PngReader() = default;
+    PngReader(const PngReader&) = delete;
+    PngReader& operator=(const PngReader&) = delete;
+    ~PngReader() { png_destroy_read_struct(&png, &info, nullptr); }
+};
+
+// libpng errors longjmp, keep local objects trivially destructible
+bool readPng(PngReader& reader, Gray8BufferIO& image) {
+    png_structp png = reader.png;
+    png_infop info = reader.info;
+    if (setjmp(png_jmpbuf(png)))
+        return false;
+    png_read_info(png, info);
+    const png_uint_32 width = png_get_image_width(png, info), height = png_get_image_height(png, info);
+    checkSampleBits(png_get_bit_depth(png, info));
+    InternalUtils::checkImageDimensions(height, width);
+    // palette to RGB, 1-4 bit gray to 8-bit, transparent color to alpha
+    png_set_expand(png);
+    const int passes = png_set_interlace_handling(png);
+    png_read_update_info(png, info);
+    const size_t rowBytes = png_get_rowbytes(png, info);
+    // every pass of an interlaced image updates the rows of the previous pass
+    const bool interlaced = passes > 1;
+    reader.rows.resize(interlaced ? rowBytes * height : rowBytes);
+    image.assign(width, height, 1, png_get_channels(png, info));
+    for (int pass = 1; pass <= passes; ++pass)
+        for (png_uint_32 y = 0; y < height; ++y) {
+            uint8_t* const row = reader.rows.data() + (interlaced ? y * rowBytes : 0);
+            png_read_row(png, row, nullptr);
+            if (pass == passes)
+                splitRow(row, y, image);
+        }
+    png_read_end(png, nullptr);
+    return true;
+}
+
+struct JpegReader {
+    jpeg_decompress_struct info{};
+    jpeg_error_mgr errors{};
+    jpeg_progress_mgr progress{};
+    std::jmp_buf failure{};
+    char message[JMSG_LENGTH_MAX]{};
+    std::vector<uint8_t> row;
+
+    JpegReader() = default;
+    JpegReader(const JpegReader&) = delete;
+    JpegReader& operator=(const JpegReader&) = delete;
+    ~JpegReader() { jpeg_destroy_decompress(&info); }
+};
+
+void failJpeg(j_common_ptr info) {
+    auto& reader = *static_cast<JpegReader*>(info->client_data);
+    info->err->format_message(info, reader.message);
+    std::longjmp(reader.failure, 1);
+}
+void ignoreJpegWarning(j_common_ptr) {}
+
+// a few bytes per scan can keep the decoder busy for minutes
+void limitJpegScans(j_common_ptr info) {
+    constexpr int maxScans = 100;
+    auto& reader = *static_cast<JpegReader*>(info->client_data);
+    if (reader.info.input_scan_number <= maxScans)
+        return;
+    std::snprintf(reader.message, sizeof(reader.message), "more than %d scans", maxScans);
+    std::longjmp(reader.failure, 1);
+}
+
+// libjpeg errors longjmp, keep local objects trivially destructible
+bool readJpeg(JpegReader& reader, std::FILE* file, Gray8BufferIO& image) {
+    jpeg_decompress_struct& info = reader.info;
+    info.err = jpeg_std_error(&reader.errors);
+    info.err->error_exit = failJpeg;
+    info.err->output_message = ignoreJpegWarning;
+    info.client_data = &reader;
+    if (setjmp(reader.failure))
+        return false;
+    jpeg_create_decompress(&info);
+    reader.progress.progress_monitor = limitJpegScans;
+    info.progress = &reader.progress;
+    jpeg_stdio_src(&info, file);
+    jpeg_read_header(&info, TRUE);
+    checkError(info.num_components == 4, "Unsupported image: CMYK JPEG, only grayscale and RGB JPEG images are supported");
+    checkError(info.num_components != 1 && info.num_components != 3, "Unsupported image: JPEG with " + std::to_string(info.num_components) + " components");
+    // libjpeg allocates whole progressive images when it starts
+    InternalUtils::checkImageDimensions(info.image_height, info.image_width);
+    jpeg_start_decompress(&info);
+    image.assign(info.output_width, info.output_height, 1, info.output_components);
+    reader.row.resize(static_cast<size_t>(info.output_width) * info.output_components);
+    while (info.output_scanline < info.output_height) {
+        const JDIMENSION y = info.output_scanline;
+        JSAMPROW row = reader.row.data();
+        jpeg_read_scanlines(&info, &row, 1);
+        splitRow(row, y, image);
+    }
+    jpeg_finish_decompress(&info);
+    return true;
+}
 
 // "index" of a row of packed 1, 2, 4 or 8-bit samples
 int packedSample(const uint8_t* row, const size_t index, const int bits) {
@@ -186,6 +348,27 @@ std::array<std::array<uint8_t, 256>, 3> tiffSampleMaps(TIFF* tiff, const uint16_
 }
 } // namespace
 
+Gray8BufferIO ImageDecoders::loadPng(const string& imageFile) {
+    std::ifstream file(imageFile, std::ios::binary);
+    PngReader reader;
+    checkError(!reader.info, "Unable to initialize the PNG decoder");
+    png_set_read_fn(reader.png, static_cast<std::istream*>(&file), readPngBytes);
+    Gray8BufferIO image;
+    const bool complete = readPng(reader, image);
+    checkError(!complete, "The PNG image is damaged (" + reader.message + "): " + imageFile);
+    return image;
+}
+
+Gray8BufferIO ImageDecoders::loadJpeg(const string& imageFile) {
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(imageFile.c_str(), "rb"), std::fclose);
+    checkError(!file, "Cannot open image: " + imageFile);
+    JpegReader reader;
+    Gray8BufferIO image;
+    const bool complete = readJpeg(reader, file.get(), image);
+    checkError(!complete, "The JPEG image is damaged (" + string(reader.message) + "): " + imageFile);
+    return image;
+}
+
 Gray8BufferIO ImageDecoders::loadBmp(const string& imageFile) {
     std::ifstream file(imageFile, std::ios::binary);
     const string invalid = "Invalid BMP image: " + imageFile;
@@ -229,11 +412,14 @@ Gray8BufferIO ImageDecoders::loadBmp(const string& imageFile) {
     }
 
     const size_t rowBytes = ((static_cast<size_t>(width) * bits + 31) / 32) * 4;
+    const string incomplete = "The BMP image is incomplete: " + imageFile;
+    const std::streamoff fileBytes = file.seekg(0, std::ios::end).tellg();
+    checkError(fileBytes - pixelOffset < static_cast<std::streamoff>(rowBytes) * height, incomplete);
     std::vector<uint8_t> row(rowBytes);
     Gray8BufferIO image(static_cast<unsigned int>(width), static_cast<unsigned int>(height), 1, 3);
     file.seekg(pixelOffset);
     for (int64_t line = 0; line < height; ++line) {
-        checkError(!readBytes(file, row.data(), rowBytes), "The BMP image is incomplete: " + imageFile);
+        checkError(!readBytes(file, row.data(), rowBytes), incomplete);
         const unsigned int y = static_cast<unsigned int>(topDown ? line : height - 1 - line);
         uint8_t* const red = image.data(0, y, 0, 0);
         uint8_t* const green = image.data(0, y, 0, 1);
@@ -282,7 +468,7 @@ Gray8BufferIO ImageDecoders::loadTiff(const string& imageFile, int& orientation)
     TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_COMPRESSION, &compression);
     TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_ORIENTATION, &storedOrientation);
     orientation = storedOrientation >= 1 && storedOrientation <= 8 ? storedOrientation : 1;
-    checkError(bits > 8, "Unsupported image: " + std::to_string(bits) + " bits per sample, only 8-bit images are supported");
+    checkSampleBits(bits);
     InternalUtils::checkImageDimensions(height, width);
     InternalUtils::checkedElements(static_cast<int>(height), static_cast<int>(width), std::max<int>(samplesPerPixel, 1));
 

@@ -11,6 +11,7 @@
 #include <QString>
 #include <QStringList>
 #include <QtWidgets/QApplication>
+#include <windows.h>
 
 /*!
  *  \brief  Application entry point and GUI initialization
@@ -19,6 +20,8 @@
 
 // application entry point initializing Qt and launching the main window
 int main(int argc, char* argv[]) {
+    // no DLL loads from the current folder
+    SetDllDirectoryW(L"");
     QApplication app(argc, argv);
     app.setWindowIcon(QIcon(":/assets/watermark_icon.ico"));
     // share painted widget colors with the stylesheet

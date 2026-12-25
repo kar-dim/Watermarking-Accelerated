@@ -108,9 +108,12 @@ constexpr AVPixelFormat supportedHwFormats[] = {
 
 namespace video_utils {
 namespace {
+// largest frame of the hardware decoders, 8192x8192
+constexpr int64_t maxFramePixels = 8192LL * 8192;
 
 AVCodecContextPtr allocateCodecContext(const AVCodec* codec) {
     AVCodecContextPtr context(video_utils::checkedAlloc(avcodec_alloc_context3(codec)));
+    context->max_pixels = maxFramePixels;
     attachLibavLog(context.get());
     return context;
 }
@@ -452,7 +455,7 @@ AVCodecContextPtr openSoftwareDecoder(const AVCodecParameters* inputCodecParams,
 }
 
 // HDR peak luminance in units of 100 nits, static HDR10 metadata not present on NVDEC
-// clamp to at least 100 nits to keep Mobius coefficients finite
+// clamp to 100-10000 nits (end of the PQ curve) to keep Mobius coefficients finite
 float getHdrPeak(const VideoSession* s) {
     const AVCodecParameters* params = s->videoStream->codecpar;
     const auto sideData = [&](const AVPacketSideDataType type, const size_t size) -> const uint8_t* {
@@ -465,7 +468,7 @@ float getHdrPeak(const VideoSession* s) {
     else if (const auto* display = reinterpret_cast<const AVMasteringDisplayMetadata*>(sideData(AV_PKT_DATA_MASTERING_DISPLAY_METADATA, sizeof(AVMasteringDisplayMetadata)));
         display && display->has_luminance != 0 && display->max_luminance.num > 0 && display->max_luminance.den > 0)
         peak = static_cast<float>(av_q2d(display->max_luminance) / 100.0);
-    return std::max(1.0f, peak);
+    return std::clamp(peak, 1.0f, 100.0f);
 }
 
 #if defined(_USE_GPU_)
@@ -476,12 +479,8 @@ MobiusParams hdrMobius(const VideoSession* s) { return MobiusParams::fromHdrPeak
 // probe through separate demuxer, rejected hardware path leaves input untouched
 AVFramePtr firstHardwareFrame(AVCodecContext* decoder, const VideoSession* session) {
     checkCancelled(session);
-    AVFormatContext* rawInput = video_utils::checkedAlloc(avformat_alloc_context());
-    checkError(!rawInput, "Failed to allocate probe input");
-    rawInput->interrupt_callback = {interruptVideo, const_cast<VideoSession*>(session)};
-    const int opened = avformat_open_input(&rawInput, session->settings.videoFile.c_str(), nullptr, nullptr);
-    AVFormatContextPtr input(rawInput);
-    if (opened < 0)
+    AVFormatContextPtr input;
+    if (openMediaFile(input, session->settings.videoFile, {interruptVideo, const_cast<VideoSession*>(session)}) < 0)
         return nullptr;
     const auto hasVideoStream = [&] {
         return static_cast<unsigned>(session->videoStreamIndex) < input->nb_streams && input->streams[session->videoStreamIndex]->codecpar->codec_id == session->videoStream->codecpar->codec_id;
@@ -1893,6 +1892,9 @@ int processFrames(VideoSession* s, const bool needsFilter, const int filterInter
 int findVideoStream(const AVFormatContext* inputFormatCtx) { return av_find_best_stream(const_cast<AVFormatContext*>(inputFormatCtx), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0); }
 
 AVCodecContextPtr openDecoder(VideoSession* session) {
+    const AVCodecParameters* source = session->videoStream->codecpar;
+    checkMediaError(static_cast<int64_t>(source->width) * source->height > maxFramePixels,
+        std::format("The video is {}x{}, frames above 67 megapixels (8192x8192) are not supported.", source->width, source->height));
     session->useHwDecoder = false;
     AVCodecContextPtr decoder;
 #if defined(_USE_CUDA_)

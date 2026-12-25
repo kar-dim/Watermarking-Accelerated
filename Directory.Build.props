@@ -2,8 +2,9 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup Label="Watermarking shared paths">
     <WatermarkingRoot>$(MSBuildThisFileDirectory)</WatermarkingRoot>
-    <WatermarkingLibraryOutputDirectory>$(WatermarkingRoot)$(Platform)\lib\$(Configuration)\</WatermarkingLibraryOutputDirectory>
     <WatermarkingCoreDir>$(WatermarkingRoot)Watermarking-Core\</WatermarkingCoreDir>
+    <WatermarkingLibraryOutputDirectory>$(WatermarkingCoreDir)$(Platform)\lib\$(Configuration)\</WatermarkingLibraryOutputDirectory>
+    <IntDir>$(MSBuildProjectDirectory)\$(Platform)\obj\$(Configuration)\</IntDir>
     <WatermarkingPublicIncludeDirectories>$(WatermarkingCoreDir)include</WatermarkingPublicIncludeDirectories>
     <WatermarkingImageIncludeDirectories>$(WatermarkingCoreDir)libs\CImg;$(WatermarkingCoreDir)libs\zlib\include;$(WatermarkingCoreDir)libs\libpng\include;$(WatermarkingCoreDir)libs\libjpeg\include;$(WatermarkingCoreDir)libs\libwebp\include;$(WatermarkingCoreDir)libs\libtiff\include</WatermarkingImageIncludeDirectories>
     <WatermarkingMediaIncludeDirectory>$(WatermarkingCoreDir)libs\ffmpeg\include</WatermarkingMediaIncludeDirectory>

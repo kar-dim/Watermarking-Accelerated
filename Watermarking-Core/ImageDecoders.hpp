@@ -13,10 +13,16 @@ struct CImg;
 using Gray8BufferIO = cimg_library::CImg<uint8_t>;
 
 /*!
- *  \brief  BMP and TIFF decoders for the layouts CImg misreads, and the image properties it does not report
+ *  \brief  Decoders that check the image size before they allocate, and the image properties CImg does not report
  *  \author Dimitris Karatzas
  */
 namespace ImageDecoders {
+// 8-bit PNG as stored, palettes as RGB and transparency as an alpha channel
+Gray8BufferIO loadPng(const std::string& imageFile);
+
+// grayscale or RGB JPEG, without its EXIF orientation
+Gray8BufferIO loadJpeg(const std::string& imageFile);
+
 // BMP without RLE compression as RGB, short palettes and bit masks included
 Gray8BufferIO loadBmp(const std::string& imageFile);
 

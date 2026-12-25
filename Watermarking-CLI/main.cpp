@@ -652,6 +652,8 @@ static int runCliBenchmark(const Settings& settings, const float psnr, const boo
  *  \author Dimitris Karatzas
  */
 int main(const int argc, char* argv[]) {
+    // no DLL loads from the current folder
+    SetDllDirectoryW(L"");
     // the process code page is UTF-8 (utf8.manifest), the console must print the same bytes
     SetConsoleOutputCP(CP_UTF8);
     int exitCode = EXIT_SUCCESS;

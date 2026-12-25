@@ -82,7 +82,9 @@ struct LibavLogTarget {
 
     explicit LibavLogTarget(const VideoSession* session) : session(session), observer(session->settings.observer) {}
 
-    void write(const std::string& text) {
+    void write(std::string text) {
+        // libav messages can quote file content, terminals run its escape codes
+        std::erase_if(text, [](const unsigned char c) { return (c < 0x20 && c != '\n' && c != '\t') || c == 0x7F; });
         const std::lock_guard lock(mutex);
         observer->onLog(text);
     }

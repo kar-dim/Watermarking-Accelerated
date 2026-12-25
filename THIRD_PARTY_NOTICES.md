@@ -39,6 +39,7 @@ The notices do not establish all implementation components or exact binary revis
 CImg offers CeCILL-C or CeCILL-2.1. The CeCILL-2.1 text and contributor notices
 for this GPL combination remain to be collected.
 TinyEXIF is copyright (c) 2015-2025 Seacave and identifies the MIT license.
+This copy adds bounds checks for damaged EXIF offsets.
 Its full permission/disclaimer remains to be collected.
 
 ## Compute backends

@@ -7,6 +7,8 @@
 #define cimg_use_openmp
 #define cimg_use_webp
 #define cimg_use_tiff
+// CImg reads some file headers itself, same limit as InternalUtils::checkedElements for 8-bit pixels
+#define cimg_max_buf_size ((cimg_ulong)1 << 31)
 #include <CImg.h>
 #include <cstdint>
 

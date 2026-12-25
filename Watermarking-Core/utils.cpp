@@ -17,6 +17,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -230,11 +231,13 @@ void saveCimgByExtension(const Gray8BufferIO& cimgToSave, const string& path) {
     }
 }
 
-unsigned int pnmMaxValue(std::istream& input) {
+// CImg keeps only the low byte of 16-bit samples and leaves the missing pixels of a short file unset
+void checkPnmHeader(std::istream& input, const char type) {
     input.clear();
     input.seekg(2);
+    // width, height and highest sample, bitmaps have no highest sample
     unsigned int values[3]{};
-    for (unsigned int& value : values) {
+    for (unsigned int& value : std::span(values, type == '1' || type == '4' ? 2 : 3)) {
         for (int c = input.peek(); c == '#' || std::isspace(c); c = input.peek()) {
             if (c == '#')
                 input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
@@ -243,7 +246,13 @@ unsigned int pnmMaxValue(std::istream& input) {
         }
         checkError(!(input >> value), "Invalid PNM header");
     }
-    return values[2];
+    checkError(values[2] > 255, "Unsupported image: 16 bits per sample, only 8-bit images are supported");
+    InternalUtils::checkImageDimensions(values[1], values[0]);
+    if (type != '5' && type != '6')
+        return;
+    const std::streamoff pixelOffset = static_cast<std::streamoff>(input.tellg()) + 1;
+    const std::streamoff fileBytes = input.seekg(0, std::ios::end).tellg();
+    checkError(fileBytes - pixelOffset < static_cast<std::streamoff>(values[0]) * values[1] * (type == '6' ? 3 : 1), "The PNM image is incomplete");
 }
 
 // unhandled orientations skip rotation
@@ -259,21 +268,18 @@ Gray8BufferIO loadImage8(const string& imageFile, int& orientation) {
         throw std::runtime_error("Cannot open image: " + imageFile);
     input.read(header, sizeof(header));
     const auto matches = [&](const char* signature, size_t length) { return input.gcount() >= static_cast<std::streamsize>(length) && !std::memcmp(header, signature, length); };
-    const bool jpeg = matches("\xff\xd8\xff", 3);
-    unsigned int bitsPerValue = 8;
     orientation = 1;
     Gray8BufferIO image;
     if (matches("\x89PNG\r\n\x1a\n", 8)) {
-        image.load_png(imageFile.c_str(), &bitsPerValue);
+        image = ImageDecoders::loadPng(imageFile);
         orientation = ImageDecoders::pngOrientation(input);
     } else if (matches("II*\0", 4) || matches("MM\0*", 4) || matches("II+\0", 4) || matches("MM\0+", 4))
         image = ImageDecoders::loadTiff(imageFile, orientation);
     else if (header[0] == 'P' && header[1] >= '1' && header[1] <= '6') {
-        // CImg keeps only the low byte of 16-bit PNM samples
-        checkError(header[1] != '1' && header[1] != '4' && pnmMaxValue(input) > 255, "Unsupported image: 16 bits per sample, only 8-bit images are supported");
+        checkPnmHeader(input, header[1]);
         image.load_pnm(imageFile.c_str());
-    } else if (jpeg) {
-        image.load_jpeg(imageFile.c_str());
+    } else if (matches("\xff\xd8\xff", 3)) {
+        image = ImageDecoders::loadJpeg(imageFile);
         input.clear();
         input.seekg(0);
         orientation = exifOrientation(TinyEXIF::EXIFInfo(input));
@@ -285,9 +291,6 @@ Gray8BufferIO loadImage8(const string& imageFile, int& orientation) {
     } else
         throw std::runtime_error("Unsupported image format: " + imageFile);
     checkError(image.depth() != 1, "Unsupported image depth");
-    checkError(bitsPerValue > 8, "Unsupported image: " + std::to_string(bitsPerValue) + " bits per sample, only 8-bit images are supported");
-    // convert CMYK JPEG to RGB, JPEG has no alpha channel
-    checkError(jpeg && image.spectrum() == 4, "Unsupported image: CMYK JPEG, only grayscale and RGB JPEG images are supported");
     InternalUtils::checkImageDimensions(image.height(), image.width());
     InternalUtils::checkedElements(image.height(), image.width(), image.spectrum());
     return image;
@@ -379,7 +382,9 @@ namespace {
 std::vector<uint8_t> readJpegFile(const string& imageFile) {
     std::ifstream fileStream(imageFile, std::ifstream::binary | std::ifstream::ate);
     const std::streamoff size = fileStream ? static_cast<std::streamoff>(fileStream.tellg()) : 0;
-    std::vector<uint8_t> file(size >= 2 ? 2 : 0);
+    // the CPU decoder reads larger files in small blocks
+    constexpr std::streamoff maxBytes = std::numeric_limits<int>::max();
+    std::vector<uint8_t> file(size >= 2 && size <= maxBytes ? 2 : 0);
     if (file.empty() || !fileStream.seekg(0).read(reinterpret_cast<char*>(file.data()), 2) || file[0] != 0xFF || file[1] != 0xD8)
         return {};
     file.resize(static_cast<size_t>(size));
@@ -461,7 +466,7 @@ ImageFileBuffer InternalUtils::loadImage(const string& imageFile, const bool cap
     auto& cols = buf.cols;
     auto& isRGB = buf.isRGB;
 #if defined(_USE_CUDA_)
-    // read JPEG once, nvJPEG decodes on device, fall back to CImg on error
+    // read JPEG once, nvJPEG decodes on device, fall back to libjpeg on error
     const std::vector<uint8_t> jpeg = readJpegFile(imageFile);
     // nvJPEG converts every color JPEG from YCbCr
     if (!jpeg.empty() && !ImageDecoders::jpegStoresRgb(jpeg.data(), jpeg.size())) {
