@@ -1,10 +1,11 @@
 #include "BatchUtils.hpp"
+#include "ImageDecoders.hpp"
 #include "include/ImageBatch.hpp"
 #include "include/Utf8Path.hpp"
-#include "OutputFile.hpp"
 #include "utils.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -20,14 +21,18 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <windows.h>
 
 #if defined(_USE_OPENCL_)
 #include "OclQueueManager.hpp"
+#include "opencl_utils.hpp"
 #elif defined(_USE_CUDA_)
 #include "CudaCheck.hpp"
 #include "CudaStreamManager.hpp"
 #include <cstring>
 #include <cuda_runtime.h>
+#elif defined(_USE_EIGEN_)
+#include "eigen_utils.hpp"
 #endif
 
 /*!
@@ -41,13 +46,62 @@ using namespace BatchUtils;
 
 bool terminal(const ImageBatchState state) { return state == ImageBatchState::Completed || state == ImageBatchState::Failed || state == ImageBatchState::Cancelled; }
 
-#if defined(_USE_GPU_)
-constexpr std::size_t saveMemoryBudget(const std::size_t memoryBytes) {
-    // queued saves keep GPU buffers alive while the next image is processed (512 MB)
-    constexpr std::size_t maxSaveBytes = 512ull << 20;
-    return std::clamp<std::size_t>(memoryBytes / 8, 1, maxSaveBytes);
+// part of the device or system memory for images that wait before or after the watermarking
+constexpr std::size_t memoryShare(const std::size_t memoryBytes, const std::size_t maxBytes) { return std::clamp<std::size_t>(memoryBytes / 8, 1, maxBytes); }
+
+std::size_t systemMemory() {
+    MEMORYSTATUSEX status{.dwLength = sizeof(status)};
+    return GlobalMemoryStatusEx(&status) ? static_cast<std::size_t>(status.ullTotalPhys) : 0;
 }
-#endif
+
+// finds how many images must load at once from measured times, the best number depends on the CPU, the GPU and the image format
+class LoadPlan {
+  public:
+    LoadPlan(const std::size_t threads, const bool saves) : threads(threads), loads(std::clamp<std::size_t>(threads / 2, 1, threads)), saves(saves) {}
+
+    std::size_t count() const { return loads; }
+
+    void beforeWait() {
+        const std::chrono::duration<double> elapsed = Clock::now() - received;
+        // the first image also creates the watermark
+        if (images > 1)
+            average(processSeconds, elapsed.count());
+    }
+
+    void afterLoad(const double seconds) {
+        received = Clock::now();
+        ++images;
+        average(loadSeconds, seconds);
+        if (processSeconds <= 0.0)
+            return;
+        // loads and saves share the CPU threads
+        const double workSeconds = loadSeconds + (!saves ? 0.0 : saveSeconds > 0.0 ? saveSeconds : loadSeconds);
+        const double wanted = std::min(std::ceil(loadSeconds / processSeconds) + 1.0, std::ceil(static_cast<double>(threads) * loadSeconds / workSeconds));
+        loads = static_cast<std::size_t>(std::clamp(wanted, 1.0, static_cast<double>(threads)));
+    }
+
+    void afterSave(const double seconds) { average(saveSeconds, seconds); }
+
+  private:
+    using Clock = std::chrono::steady_clock;
+    static void average(double& value, const double sample) { value = value > 0.0 ? (value + sample) / 2.0 : sample; }
+
+    const std::size_t threads;
+    std::size_t loads;
+    const bool saves;
+    std::size_t images = 0;
+    double loadSeconds = 0.0;
+    double processSeconds = 0.0;
+    double saveSeconds = 0.0;
+    Clock::time_point received;
+};
+
+// memory of an image after loading
+std::size_t loadedBytes(const std::string& imageFile, const bool lumaOnly, const std::size_t limit) {
+    const std::size_t pixels = ImageDecoders::pixelCount(imageFile);
+    // float luma and the RGB planes
+    return pixels > 0 ? pixels * (lumaOnly ? 4 : 7) : limit / 4;
+}
 
 class Queue {
   public:
@@ -310,9 +364,10 @@ ImageBatchSummary runImageBatch(const ImageBatchSettings& settings, const std::v
         }
     }
     const auto workerCount = std::max<std::size_t>(1, devices.size());
-    const auto loadBudget = std::max<std::size_t>(InternalUtils::batchLoadThreads(), workerCount);
+    // every image loads on one thread
+    const auto loadBudget = std::max<std::size_t>(omp_get_num_procs(), workerCount);
     const auto saveBudget = std::max<std::size_t>(omp_get_max_threads(), workerCount);
-    const auto depth = std::max<std::size_t>(1, loadBudget / workerCount);
+    const auto maxLoads = std::max<std::size_t>(1, loadBudget / workerCount);
     const auto saveSlots = std::max<std::size_t>(1, std::min(jobs.size(), saveBudget / workerCount));
     std::counting_semaphore<> loadSlots(static_cast<std::ptrdiff_t>(loadBudget + 1));
     std::latch initialized(static_cast<std::ptrdiff_t>(devices.size()));
@@ -339,14 +394,21 @@ ImageBatchSummary runImageBatch(const ImageBatchSettings& settings, const std::v
                         queue.retire(device.index, {});
                         return;
                     }
-                    std::size_t saveMemory = 0;
-                    std::size_t prefetchDepth = depth;
+                    constexpr std::size_t maxLoadedBytes = 1ull << 30;
+                    // 352MB selected: two 30 MP images fit
+                    constexpr std::size_t maxDeviceSaveBytes = 352ull << 20;
+                    constexpr std::size_t maxHostSaveBytes = 1ull << 30;
+                    std::size_t memoryBytes = 0;
 #if defined(_USE_OPENCL_)
-                    OclQueueManager::initialize(device.index, device.identity);
+                    OclQueueManager::initialize(device.index, device.identity, false);
                     const DeviceMemoryCleanup cleanup(device.index);
                     const auto owner = OclQueueManager::current();
-                    if (!settings.detect)
-                        saveMemory = saveMemoryBudget(owner->getDevice().getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>());
+                    memoryBytes = owner->getDevice().getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>();
+                    // compile while the first images load
+                    const auto kernels = std::async(std::launch::async, [owner, p = settings.p] {
+                        const OclQueueManager::Binding binding(owner);
+                        cl_utils::prepareWatermarkKernels(p);
+                    });
 #elif defined(_USE_CUDA_)
                     cudaDeviceProp properties{};
                     CUDA_CHECK(cudaGetDeviceProperties(&properties, device.index));
@@ -355,43 +417,42 @@ ImageBatchSummary runImageBatch(const ImageBatchSettings& settings, const std::v
                     CUDA_CHECK(cudaSetDevice(device.index));
                     const DeviceMemoryCleanup cleanup(device.index);
                     CudaStreamManager::getInstance().getComputeStream();
-                    std::size_t freeBytes = 0, totalBytes = 0;
-                    CUDA_CHECK(cudaMemGetInfo(&freeBytes, &totalBytes));
-                    // each prefetch can hold decoded pixels, luma and JPEG scratch at once
-                    constexpr std::size_t estimatedBytesPerPrefetch = 2ull << 30;
-                    prefetchDepth = std::clamp<std::size_t>(freeBytes / estimatedBytesPerPrefetch, 1, depth);
-                    if (!settings.detect)
-                        saveMemory = saveMemoryBudget(freeBytes);
+                    std::size_t totalBytes = 0;
+                    CUDA_CHECK(cudaMemGetInfo(&memoryBytes, &totalBytes));
 #else
                     initializeEnvironment(0);
+                    const eigen_utils::ShortThreadWait shortWait;
+                    memoryBytes = systemMemory();
 #endif
+                    const std::size_t loadedLimit = memoryShare(memoryBytes, maxLoadedBytes);
                     auto session = createImageSession(settings.password, settings.p, settings.psnr);
-                    // the saver must join before staged files are destroyed during error cleanup
-                    std::map<std::size_t, std::unique_ptr<OutputFile>> staged;
                     std::optional<ImageSaver> saver;
                     if (!settings.detect)
-                        saver.emplace(saveSlots, saveMemory);
+                        saver.emplace(saveSlots, ImageSaver::Memory{memoryShare(memoryBytes, maxDeviceSaveBytes), memoryShare(systemMemory(), maxHostSaveBytes)});
                     // a fast GPU must not consume a short batch while another selected GPU is still starting
                     arrival.wait();
+                    LoadPlan plan(maxLoads, !settings.detect);
                     const auto reportSaves = [&](const auto& results) {
                         for (const auto& result : results) {
-                            auto found = staged.find(result.id);
-                            if (found == staged.end())
-                                throw std::logic_error("An image save has no owning batch job");
-                            try {
-                                if (!result.error.empty())
-                                    throw std::runtime_error(result.error);
-                                found->second->commit(false);
-                                queue.update(result.id, ImageBatchState::Completed, jobs[result.id].outputPath);
-                            } catch (const std::exception& error) { queue.update(result.id, ImageBatchState::Failed, error.what()); }
-                            staged.erase(found);
+                            plan.afterSave(result.seconds);
+                            const bool saved = result.error.empty();
+                            queue.update(result.id, saved ? ImageBatchState::Completed : ImageBatchState::Failed, saved ? jobs[result.id].outputPath : result.error);
                         }
+                    };
+                    struct Loaded {
+                        PreloadedHandle image;
+                        double seconds = 0.0;
                     };
                     struct Pending {
                         std::size_t id;
-                        std::future<PreloadedHandle> loaded;
+                        std::size_t bytes;
+                        std::future<Loaded> loaded;
                     };
                     std::deque<Pending> pending;
+                    std::size_t pendingBytes = 0;
+                    // a claimed job that waits until enough memory is free
+                    std::optional<std::pair<std::size_t, std::size_t>> held;
+                    std::vector<PreloadedHandle> spareImages;
                     const auto load = [&
 #if defined(_USE_CUDA_)
                                           ,
@@ -400,35 +461,50 @@ ImageBatchSummary runImageBatch(const ImageBatchSettings& settings, const std::v
                                           ,
                                           owner
 #endif
-                    ](const std::size_t id) {
+                    ](const std::size_t id, PreloadedHandle spare) {
                         loadSlots.acquire();
                         struct Release {
                             decltype(loadSlots)& slots;
                             ~Release() { slots.release(); }
                         } release{loadSlots};
                         if (control.cancelled())
-                            return PreloadedHandle{};
+                            return Loaded{};
 #if defined(_USE_OPENCL_)
                         const OclQueueManager::Binding binding(owner);
 #elif defined(_USE_CUDA_)
                         CUDA_CHECK(cudaSetDevice(device.index));
 #endif
-                        return InternalUtils::preloadImageSerial(jobs[id].inputPath, -1);
+                        const auto loadStart = std::chrono::steady_clock::now();
+                        auto image = InternalUtils::preloadImageSerial(jobs[id].inputPath, settings.detect, std::move(spare));
+                        return Loaded{std::move(image), std::chrono::duration<double>(std::chrono::steady_clock::now() - loadStart).count()};
                     };
                     const auto launch = [&] {
-                        const auto id = queue.claim(device.index);
-                        if (!id)
+                        if (!held) {
+                            const auto claimed = queue.claim(device.index);
+                            if (!claimed)
+                                return false;
+                            held.emplace(*claimed, loadedBytes(jobs[*claimed].inputPath, settings.detect, loadedLimit));
+                        }
+                        const auto [id, bytes] = *held;
+                        if (!pending.empty() && (bytes > loadedLimit || pendingBytes > loadedLimit - bytes))
                             return false;
+                        held.reset();
+                        PreloadedHandle spare;
+                        if (!spareImages.empty()) {
+                            spare = std::move(spareImages.back());
+                            spareImages.pop_back();
+                        }
                         try {
-                            pending.push_back({*id, std::async(std::launch::async, load, *id)});
+                            pending.push_back({id, bytes, std::async(std::launch::async, load, id, std::move(spare))});
                         } catch (...) {
-                            queue.update(*id, ImageBatchState::Failed, "Could not start image loading");
+                            queue.update(id, ImageBatchState::Failed, "Could not start image loading");
                             throw;
                         }
+                        pendingBytes += bytes;
                         return true;
                     };
                     for (;;) {
-                        while (pending.size() < prefetchDepth && launch()) {}
+                        while (pending.size() < plan.count() && launch()) {}
                         if (pending.empty()) {
                             if (saver)
                                 reportSaves(saver->finish());
@@ -440,34 +516,30 @@ ImageBatchSummary runImageBatch(const ImageBatchSettings& settings, const std::v
                             break;
                         auto next = std::move(pending.front());
                         pending.pop_front();
-#if !defined(_USE_CUDA_)
-                        launch();
-#endif
+                        pendingBytes -= next.bytes;
+                        while (pending.size() < plan.count() && launch()) {}
                         try {
-                            auto image = next.loaded.get();
+                            plan.beforeWait();
+                            auto [image, loadSeconds] = next.loaded.get();
+                            plan.afterLoad(loadSeconds);
                             if (!image || control.cancelled()) {
                                 queue.update(next.id, ImageBatchState::Cancelled, "Batch cancelled");
                                 continue;
                             }
-                            bindPreloadedImage(session.get(), std::move(image));
+                            InternalUtils::exchangePreloadedImage(session.get(), image);
+#if defined(_USE_EIGEN_)
+                            spareImages.push_back(std::move(image));
+#else
+                            image.reset();
+#endif
                             queue.update(next.id, ImageBatchState::Processing);
                             if (settings.detect) {
                                 const auto correlation = detectLoadedImage(session.get());
                                 queue.update(next.id, ImageBatchState::Completed, {}, correlation);
                             } else {
-                                auto output = std::make_unique<OutputFile>();
-                                fs::create_directories(fs::absolute(pathFromUtf8(jobs[next.id].outputPath)).parent_path());
-                                output->prepare(jobs[next.id].outputPath, true);
                                 embedImage(session.get());
-                                const auto path = output->path();
-                                staged.emplace(next.id, std::move(output));
                                 queue.update(next.id, ImageBatchState::Saving);
-                                try {
-                                    saver->saveExact(session.get(), path, next.id);
-                                } catch (...) {
-                                    staged.erase(next.id);
-                                    throw;
-                                }
+                                saver->saveNewFile(session.get(), jobs[next.id].outputPath, next.id);
                                 reportSaves(saver->takeFinished());
                             }
                         } catch (const std::exception& error) {

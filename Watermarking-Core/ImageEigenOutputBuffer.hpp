@@ -1,6 +1,7 @@
 #pragma once
 #include "Eigen/Core"
 #include "eigen_rgb_array.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 #include <variant>
@@ -33,6 +34,18 @@ class ImageEigenOutputBuffer {
         if (!std::holds_alternative<Gray8Buffer>(data))
             return false;
         return getGray().rows() == rows && getGray().cols() == cols;
+    }
+    // reuses the memory when it holds as many pixels, false keeps the old shape
+    bool reshape(const int rows, const int cols, const bool rgb) {
+        const auto fits = [&](const Gray8Buffer& plane) { return plane.size() == static_cast<Eigen::Index>(rows) * cols; };
+        if (rgb ? !isRGB() || !std::ranges::all_of(getRGB(), fits) : !std::holds_alternative<Gray8Buffer>(data) || !fits(getGray()))
+            return false;
+        if (!rgb)
+            getGray().resize(rows, cols);
+        else
+            for (auto& plane : getRGB())
+                plane.resize(rows, cols);
+        return true;
     }
     const Gray8Buffer& getGray() const { return std::get<Gray8Buffer>(data); }
     const EigenArrayU8RGB& getRGB() const { return std::get<EigenArrayU8RGB>(data); }

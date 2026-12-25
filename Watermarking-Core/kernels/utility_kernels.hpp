@@ -235,9 +235,11 @@ __kernel void orient_row_major_to_col_major(
                 const uchar r = tile[0][tileY][tileX];
                 const uchar g = tile[1][tileY][tileX];
                 const uchar b = tile[2][tileY][tileX];
-                rgbDst[idx] = r;
-                rgbDst[planeSize + idx] = g;
-                rgbDst[2 * planeSize + idx] = b;
+                if (rgbDst) {
+                    rgbDst[idx] = r;
+                    rgbDst[planeSize + idx] = g;
+                    rgbDst[2 * planeSize + idx] = b;
+                }
                 grayDst[idx] = (float)r * K_LUMA_R + (float)g * K_LUMA_G + (float)b * K_LUMA_B;
             } else {
                 grayDst[idx] = (float)tile[0][tileY][tileX];

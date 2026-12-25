@@ -38,6 +38,7 @@
 #include <QStyle>
 #include <QTableWidgetItem>
 #include <QThread>
+#include <QThreadPool>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <set>
@@ -110,6 +111,7 @@ QWidget* WatermarkingUI::createSettingsRow(SettingsControls& controls, QWidget* 
     controls.p = new QComboBox(row);
     for (const int p : {3, 5, 7, 9})
         controls.p->addItem(QString::number(p), p);
+    connect(controls.p, &QComboBox::currentIndexChanged, this, [this, input = controls.p] { prepareDevices(input->currentData().toInt()); });
     addColumn("Window size (p)", controls.p, 1);
     controls.psnr = new QDoubleSpinBox(row);
     controls.psnr->setRange(1.0, 100.0);
@@ -301,7 +303,10 @@ WatermarkingUI::WatermarkingUI(QWidget* parent) : QMainWindow(parent) {
     imageBatchDevices->setObjectName("imageBatchDevices");
     for (int device = 0; device < static_cast<int>(availableDevices.size()); ++device)
         imageBatchDevices->addDevice(QString::fromStdString(availableDevices[device]), device, device == (deviceComboBox ? deviceComboBox->currentIndex() : 0));
-    imageBatchDevices->selectionChanged = [this] { batchStartButton->setEnabled(!busy && !batchFiles.empty() && !imageBatchDevices->selectedDevices().empty()); };
+    imageBatchDevices->selectionChanged = [this] {
+        batchStartButton->setEnabled(!busy && !batchFiles.empty() && !imageBatchDevices->selectedDevices().empty());
+        prepareDevices(batchSettings.p->currentData().toInt());
+    };
     batchOutputRow = makeFileRow(batchOutput, "Browse", batchPage, [this] {
         if (busy)
             return;
@@ -474,7 +479,10 @@ WatermarkingUI::WatermarkingUI(QWidget* parent) : QMainWindow(parent) {
             singleSettings.psnr->setValue(value);
     });
     if (deviceComboBox)
-        connect(deviceComboBox, &QComboBox::currentIndexChanged, this, [this] { invalidateSingleResult(); });
+        connect(deviceComboBox, &QComboBox::currentIndexChanged, this, [this] {
+            invalidateSingleResult();
+            prepareDevices(singleSettings.p->currentData().toInt());
+        });
     connect(previewButton, &QPushButton::clicked, this, [this] { startSingleOperation(); });
     connect(saveButton, &QPushButton::clicked, this, [this] { saveSingleImage(); });
     connect(batchMode, &QComboBox::currentIndexChanged, this, [this, batchForm](const int index) {
@@ -493,6 +501,21 @@ WatermarkingUI::WatermarkingUI(QWidget* parent) : QMainWindow(parent) {
     });
     refreshBatchQueue();
     qApp->installEventFilter(this);
+    prepareDevices(singleSettings.p->currentData().toInt());
+}
+
+// every selected device in the background, the first click must not wait for the device and the kernels
+void WatermarkingUI::prepareDevices(const int p) const {
+    std::set<int> devices;
+    if (!availableDevices.empty())
+        devices.insert(deviceComboBox ? deviceComboBox->currentIndex() : 0);
+    for (const auto* picker : {imageBatchDevices, videoBatchDevices})
+        if (picker) {
+            const auto selected = picker->selectedDevices();
+            devices.insert(selected.begin(), selected.end());
+        }
+    for (const int device : devices)
+        QThreadPool::globalInstance()->start([device, p] { warmUpDevice(device, p); });
 }
 
 void WatermarkingUI::selectSingleImage(const QString& path) {

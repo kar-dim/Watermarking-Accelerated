@@ -11,10 +11,13 @@
 #include "utils.hpp"
 #include <algorithm>
 #include <cctype>
+#include <csetjmp>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <span>
@@ -70,11 +73,21 @@ bool hasJpegExtension(const string& path) {
     return extension == "jpg" || extension == "jpeg";
 }
 
+// an image for the encoders
+struct EncoderImage {
+    int width = 0;
+    int height = 0;
+    // gray, RGB or RGBA
+    int channels = 0;
+    // interleaved samples of a row, valid until the next call
+    std::function<const uint8_t*(int y)> row;
+};
+
 // 24-bit BMP export without CImg overhead
-void saveBmp(const Gray8BufferIO& image, const string& path) {
+void saveBmp(const EncoderImage& image, const string& path) {
     constexpr size_t chunkBytes = size_t{1} << 20;
-    const unsigned int width = image.width();
-    const unsigned int height = image.height();
+    const unsigned int width = image.width;
+    const unsigned int height = image.height;
     const unsigned int align = (4 - (3 * width) % 4) % 4;
     const unsigned int rowBytes = (3 * width) + align;
     const unsigned int bufferSize = rowBytes * height;
@@ -97,7 +110,6 @@ void saveBmp(const Gray8BufferIO& image, const string& path) {
 
     std::ofstream file(path, std::ofstream::binary);
     checkError(!file.write(reinterpret_cast<const char*>(header), sizeof(header)), "Unable to write the image file: " + path);
-    const int channels = image.spectrum();
     // row padding bytes remain zero
     const size_t chunkRows = std::max<size_t>(chunkBytes / rowBytes, 1);
     std::vector<uint8_t> chunk(chunkRows * rowBytes, 0);
@@ -105,14 +117,10 @@ void saveBmp(const Gray8BufferIO& image, const string& path) {
     // bottom-up rows of BGR pixels
     for (int y = static_cast<int>(height) - 1; y >= 0; y--) {
         uint8_t* row = chunk.data() + (filledRows * rowBytes);
-        const uint8_t* red = image.data(0, y, 0, 0);
-        const uint8_t* green = channels >= 2 ? image.data(0, y, 0, 1) : red;
-        const uint8_t* blue = channels >= 3 ? image.data(0, y, 0, 2) : red;
-        for (unsigned int x = 0; x < width; x++) {
-            row[(3 * x) + 0] = channels == 2 ? 0 : blue[x];
-            row[(3 * x) + 1] = green[x];
-            row[(3 * x) + 2] = red[x];
-        }
+        const uint8_t* samples = image.row(y);
+        for (unsigned int x = 0; x < width; x++)
+            for (int channel = 0; channel < 3; channel++)
+                row[(3 * x) + 2 - channel] = image.channels == 1 ? samples[x] : samples[(3 * x) + channel];
         if (++filledRows == chunkRows || y == 0) {
             checkError(!file.write(reinterpret_cast<const char*>(chunk.data()), static_cast<std::streamsize>(filledRows * rowBytes)), "Unable to write the image file: " + path);
             filledRows = 0;
@@ -131,40 +139,25 @@ void writePngBytes(png_structp png, png_bytep data, const png_size_t length) {
 void flushPng(png_structp) {}
 
 // write 8-bit PNG, libpng errors longjmp, keep local objects trivially destructible
-bool writePngRows(png_structp png, png_infop info, const uint8_t* const* planes, const int channels, const png_uint_32 width, const png_uint_32 height, uint8_t* row) {
+bool writePngRows(png_structp png, png_infop info, const EncoderImage& image) {
     if (setjmp(png_jmpbuf(png)))
         return false;
-    const int colorType = channels == 1 ? PNG_COLOR_TYPE_GRAY : channels == 2 ? PNG_COLOR_TYPE_GRAY_ALPHA : channels == 3 ? PNG_COLOR_TYPE_RGB : PNG_COLOR_TYPE_RGB_ALPHA;
-    png_set_IHDR(png, info, width, height, 8, colorType, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    const int colorType = image.channels == 1 ? PNG_COLOR_TYPE_GRAY : image.channels == 3 ? PNG_COLOR_TYPE_RGB : PNG_COLOR_TYPE_RGB_ALPHA;
+    png_set_IHDR(png, info, image.width, image.height, 8, colorType, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
     // up filter with run-length deflate for faster encoding
     png_set_filter(png, PNG_FILTER_TYPE_BASE, PNG_FILTER_UP);
     png_set_compression_strategy(png, Z_RLE);
+    // also the size of the data chunks, each one costs two file writes
+    png_set_compression_buffer_size(png, 1 << 18);
     png_write_info(png, info);
-    for (png_uint_32 y = 0; y < height; y++) {
-        const size_t rowOffset = static_cast<size_t>(y) * width;
-        if (channels == 1) {
-            png_write_row(png, const_cast<png_bytep>(planes[0] + rowOffset));
-            continue;
-        }
-        if (channels == 3 || channels == 4) {
-            ImagePixels::interleaveRow(planes[0] + rowOffset, planes[1] + rowOffset, planes[2] + rowOffset, channels == 4 ? planes[3] + rowOffset : nullptr, row, width, channels);
-            png_write_row(png, row);
-            continue;
-        }
-        for (int channel = 0; channel < channels; channel++) {
-            const uint8_t* plane = planes[channel] + rowOffset;
-            for (png_uint_32 x = 0; x < width; x++)
-                row[(static_cast<size_t>(x) * channels) + channel] = plane[x];
-        }
-        png_write_row(png, row);
-    }
+    for (int y = 0; y < image.height; y++)
+        png_write_row(png, image.row(y));
     png_write_end(png, info);
     return true;
 }
 
 // PNG export with faster compression settings
-void savePng(const Gray8BufferIO& image, const string& path) {
-    const int channels = std::min(image.spectrum(), 4);
+void savePng(const EncoderImage& image, const string& path) {
     std::ofstream file(path, std::ofstream::binary);
     checkError(!file, "Unable to write the image file: " + path);
     png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
@@ -173,36 +166,103 @@ void savePng(const Gray8BufferIO& image, const string& path) {
         png_destroy_write_struct(&png, nullptr);
         throw std::runtime_error("Unable to initialize the PNG encoder for: " + path);
     }
-    const uint8_t* planes[4] = {};
-    for (int channel = 0; channel < channels; channel++)
-        planes[channel] = image.data(0, 0, 0, channel);
-    std::vector<uint8_t> row(static_cast<size_t>(image.width()) * channels);
     png_set_write_fn(png, &file, writePngBytes, flushPng);
-    const bool written = writePngRows(png, info, planes, channels, image.width(), image.height(), row.data());
+    const bool written = writePngRows(png, info, image);
     png_destroy_write_struct(&png, &info);
     checkError(!written, "Unable to write the image file: " + path);
     file.close();
     checkError(!file, "Unable to write the image file: " + path);
 }
 
-void saveWebp(const Gray8BufferIO& image, const string& path) {
-    checkError(image.width() > WEBP_MAX_DIMENSION || image.height() > WEBP_MAX_DIMENSION, "Image dimensions exceed the WebP limit");
-    const int planes = image.spectrum();
-    checkError(planes != 1 && planes != 3 && planes != 4, "WebP requires grayscale, RGB or RGBA pixels");
-    const int channels = planes == 4 ? 4 : 3;
-    const int stride = image.width() * channels;
-    std::vector<uint8_t> pixels(static_cast<size_t>(stride) * image.height());
-    for (int y = 0; y < image.height(); y++) {
-        const uint8_t* red = image.data(0, y, 0, 0);
-        const uint8_t* green = planes == 1 ? red : image.data(0, y, 0, 1);
-        const uint8_t* blue = planes == 1 ? red : image.data(0, y, 0, 2);
-        const uint8_t* alpha = planes == 4 ? image.data(0, y, 0, 3) : nullptr;
-        ImagePixels::interleaveRow(red, green, blue, alpha, pixels.data() + static_cast<size_t>(y) * stride, image.width(), channels);
+struct JpegWriter {
+    jpeg_compress_struct info{};
+    jpeg_error_mgr errors{};
+    std::jmp_buf failure{};
+    jpeg_destination_mgr destination{};
+    std::ofstream& file;
+    std::vector<uint8_t> output;
+
+    explicit JpegWriter(std::ofstream& file) : file(file), output(size_t{1} << 18) {}
+    JpegWriter(const JpegWriter&) = delete;
+    JpegWriter& operator=(const JpegWriter&) = delete;
+    ~JpegWriter() { jpeg_destroy_compress(&info); }
+};
+
+void failJpeg(j_common_ptr info) { std::longjmp(static_cast<JpegWriter*>(info->client_data)->failure, 1); }
+
+void startJpegOutput(j_compress_ptr info) {
+    auto& output = static_cast<JpegWriter*>(info->client_data)->output;
+    info->dest->next_output_byte = output.data();
+    info->dest->free_in_buffer = output.size();
+}
+
+void writeJpegOutput(j_compress_ptr info, const size_t bytes) {
+    auto& writer = *static_cast<JpegWriter*>(info->client_data);
+    if (!writer.file.write(reinterpret_cast<const char*>(writer.output.data()), static_cast<std::streamsize>(bytes)))
+        failJpeg(reinterpret_cast<j_common_ptr>(info));
+    startJpegOutput(info);
+}
+
+// libjpeg errors longjmp, keep local objects trivially destructible
+bool writeJpegRows(JpegWriter& writer, const EncoderImage& image) {
+    jpeg_compress_struct& info = writer.info;
+    info.err = jpeg_std_error(&writer.errors);
+    info.err->error_exit = failJpeg;
+    info.client_data = &writer;
+    if (setjmp(writer.failure))
+        return false;
+    jpeg_create_compress(&info);
+    writer.destination.init_destination = startJpegOutput;
+    // "free_in_buffer" is not updated for a full buffer
+    writer.destination.empty_output_buffer = [](j_compress_ptr full) -> boolean {
+        writeJpegOutput(full, static_cast<JpegWriter*>(full->client_data)->output.size());
+        return TRUE;
+    };
+    writer.destination.term_destination = [](j_compress_ptr last) { writeJpegOutput(last, static_cast<JpegWriter*>(last->client_data)->output.size() - last->dest->free_in_buffer); };
+    info.dest = &writer.destination;
+    info.image_width = image.width;
+    info.image_height = image.height;
+    info.input_components = image.channels;
+    info.in_color_space = image.channels == 1 ? JCS_GRAYSCALE : JCS_RGB;
+    jpeg_set_defaults(&info);
+    jpeg_set_quality(&info, 100, TRUE);
+    jpeg_start_compress(&info, TRUE);
+    while (info.next_scanline < info.image_height) {
+        JSAMPROW row = const_cast<JSAMPROW>(image.row(static_cast<int>(info.next_scanline)));
+        jpeg_write_scanlines(&info, &row, 1);
+    }
+    jpeg_finish_compress(&info);
+    return true;
+}
+
+// JPEG export with the same settings as nvJPEG: quality 100 and 4:2:0 color
+void saveJpeg(const EncoderImage& image, const string& path) {
+    std::ofstream file(path, std::ofstream::binary);
+    checkError(!file, "Unable to write the image file: " + path);
+    JpegWriter writer(file);
+    const bool written = writeJpegRows(writer, image);
+    file.close();
+    checkError(!written || !file, "Unable to write the image file: " + path);
+}
+
+void saveWebp(const EncoderImage& image, const string& path) {
+    checkError(image.width > WEBP_MAX_DIMENSION || image.height > WEBP_MAX_DIMENSION, "Image dimensions exceed the WebP limit");
+    const int channels = image.channels == 4 ? 4 : 3;
+    const int stride = image.width * channels;
+    std::vector<uint8_t> pixels(static_cast<size_t>(stride) * image.height);
+    for (int y = 0; y < image.height; y++) {
+        const uint8_t* samples = image.row(y);
+        uint8_t* row = pixels.data() + (static_cast<size_t>(y) * stride);
+        if (image.channels != 1)
+            std::copy_n(samples, stride, row);
+        else
+            for (int x = 0; x < image.width; x++)
+                std::fill_n(row + (3 * x), 3, samples[x]);
     }
 
     uint8_t* encoded = nullptr;
-    const auto encode = planes == 4 ? WebPEncodeRGBA : WebPEncodeRGB;
-    const size_t size = encode(pixels.data(), image.width(), image.height(), stride, 100.0f, &encoded);
+    const auto encode = channels == 4 ? WebPEncodeRGBA : WebPEncodeRGB;
+    const size_t size = encode(pixels.data(), image.width, image.height, stride, 100.0f, &encoded);
     const std::unique_ptr<uint8_t, decltype(&WebPFree)> data(encoded, WebPFree);
     checkError(!data || !size, "WebP encoding failed");
     std::ofstream file(WatermarkCore::pathFromUtf8(path), std::ios::binary);
@@ -211,24 +271,34 @@ void saveWebp(const Gray8BufferIO& image, const string& path) {
     checkError(!file, "Unable to write the WebP image file");
 }
 
-// save image using encoder for file extension
-void saveCimgByExtension(const Gray8BufferIO& cimgToSave, const string& path) {
-    const string extension = lowercaseExtension(path);
-    if (extension == "png") {
-        savePng(cimgToSave, path);
-    } else if (extension == "bmp") {
-        checkError(cimgToSave.spectrum() == 4, "BMP format does not support an alpha channel, save as PNG, TIFF or WebP instead: " + path);
-        saveBmp(cimgToSave, path);
-    } else if (hasJpegExtension(path)) {
-        checkError(cimgToSave.spectrum() == 4, "JPEG format does not support an alpha channel, save as PNG, TIFF or WebP instead: " + path);
-        cimgToSave.save_jpeg(path.c_str());
-    } else if (extension == "webp") {
-        saveWebp(cimgToSave, path);
-    } else if (extension == "tif" || extension == "tiff") {
-        cimgToSave.save_tiff(path.c_str(), 20);
-    } else {
-        throw std::runtime_error("Unsupported image format: " + extension);
+void saveTiff(const EncoderImage& image, const string& path) {
+    Gray8BufferIO planes(image.width, image.height, 1, image.channels);
+    for (int y = 0; y < image.height; y++) {
+        const uint8_t* samples = image.row(y);
+        for (int channel = 0; channel < image.channels; channel++) {
+            uint8_t* plane = planes.data(0, y, 0, channel);
+            for (int x = 0; x < image.width; x++)
+                plane[x] = samples[(x * image.channels) + channel];
+        }
     }
+    planes.save_tiff(path.c_str(), 20);
+}
+
+// save image using encoder for file extension
+void saveByExtension(const EncoderImage& image, const string& path) {
+    const string extension = lowercaseExtension(path);
+    if (extension == "png")
+        savePng(image, path);
+    else if (extension == "bmp")
+        saveBmp(image, path);
+    else if (hasJpegExtension(path))
+        saveJpeg(image, path);
+    else if (extension == "webp")
+        saveWebp(image, path);
+    else if (extension == "tif" || extension == "tiff")
+        saveTiff(image, path);
+    else
+        throw std::runtime_error("Unsupported image format: " + extension);
 }
 
 // CImg keeps only the low byte of 16-bit samples and leaves the missing pixels of a short file unset
@@ -258,8 +328,8 @@ void checkPnmHeader(std::istream& input, const char type) {
 // unhandled orientations skip rotation
 int exifOrientation(const TinyEXIF::EXIFInfo& exif) { return exif.Orientation >= 1 && exif.Orientation <= 8 ? exif.Orientation : 1; }
 
-// decode image file to 8 bits per sample, the caller applies the orientation
-Gray8BufferIO loadImage8(const string& imageFile, int& orientation) {
+// decode image file to 8 bits per sample, the caller applies the orientation. Empty when the receiver took the image
+Gray8BufferIO loadImage8(const string& imageFile, int& orientation, const ImageDecoders::StripReceiver* receiver = nullptr) {
     if (imageFile == "-")
         throw std::invalid_argument("Image input requires a file path");
     char header[12]{};
@@ -271,18 +341,17 @@ Gray8BufferIO loadImage8(const string& imageFile, int& orientation) {
     orientation = 1;
     Gray8BufferIO image;
     if (matches("\x89PNG\r\n\x1a\n", 8)) {
-        image = ImageDecoders::loadPng(imageFile);
-        orientation = ImageDecoders::pngOrientation(input);
+        image = ImageDecoders::loadPng(imageFile, orientation, receiver);
     } else if (matches("II*\0", 4) || matches("MM\0*", 4) || matches("II+\0", 4) || matches("MM\0+", 4))
         image = ImageDecoders::loadTiff(imageFile, orientation);
     else if (header[0] == 'P' && header[1] >= '1' && header[1] <= '6') {
         checkPnmHeader(input, header[1]);
         image.load_pnm(imageFile.c_str());
     } else if (matches("\xff\xd8\xff", 3)) {
-        image = ImageDecoders::loadJpeg(imageFile);
         input.clear();
         input.seekg(0);
         orientation = exifOrientation(TinyEXIF::EXIFInfo(input));
+        image = ImageDecoders::loadJpeg(imageFile, orientation, receiver);
     } else if (matches("BM", 2))
         image = ImageDecoders::loadBmp(imageFile);
     else if (input.gcount() == 12 && matches("RIFF", 4) && !std::memcmp(header + 8, "WEBP", 4)) {
@@ -290,6 +359,8 @@ Gray8BufferIO loadImage8(const string& imageFile, int& orientation) {
         orientation = ImageDecoders::webpOrientation(input);
     } else
         throw std::runtime_error("Unsupported image format: " + imageFile);
+    if (image.is_empty() && receiver)
+        return image;
     checkError(image.depth() != 1, "Unsupported image depth");
     InternalUtils::checkImageDimensions(image.height(), image.width());
     InternalUtils::checkedElements(image.height(), image.width(), image.spectrum());
@@ -322,8 +393,9 @@ void rotate(Gray8BufferIO& img, const int orientation) {
 #if defined(_USE_GPU_)
 namespace {
 // orients planar 8-bit image on device to column-major RGB and float luma
-std::pair<ImageOutputBuffer, ImageBuffer> orientOnDevice(const ImageOutputBuffer& source, const int orientation, std::vector<uint8_t>* preview) {
+std::pair<ImageOutputBuffer, ImageBuffer> orientOnDevice(const ImageOutputBuffer& source, const int orientation, const bool lumaOnly, std::vector<uint8_t>* preview) {
     const int channels = source.getChannels();
+    const bool keepRgb = channels == 3 && !lumaOnly;
     const int srcRows = source.getRows();
     const int srcCols = source.getCols();
     const bool swapAxes = orientation >= 5;
@@ -331,14 +403,14 @@ std::pair<ImageOutputBuffer, ImageBuffer> orientOnDevice(const ImageOutputBuffer
     const int cols = swapAxes ? srcRows : srcCols;
 #if defined(_USE_CUDA_)
     const cudaStream_t stream = CudaStreamManager::getInstance().getComputeStream();
-    CudaArray<uint8_t> rgb = channels == 3 ? CudaArray<uint8_t>(rows, cols, 3, stream) : CudaArray<uint8_t>();
+    CudaArray<uint8_t> rgb = keepRgb ? CudaArray<uint8_t>(rows, cols, 3, stream) : CudaArray<uint8_t>();
     CudaArray<float> gray(rows, cols, stream);
     CudaArray<uint8_t> display = preview ? CudaArray<uint8_t>(rows, cols, channels, stream) : CudaArray<uint8_t>();
     cuda_utils::launchOrientRowMajorToColMajorKernel(source.data(), rgb.data(), gray.data(), display.data(), srcCols, srcRows, channels, orientation, stream);
 #elif defined(_USE_OPENCL_)
     auto& mgr = OclQueueManager::getInstance();
     const cl_command_queue queue = mgr.getQueueRaw();
-    OclArray<uint8_t> rgb = channels == 3 ? OclArray<uint8_t>(rows, cols, 3, queue) : OclArray<uint8_t>();
+    OclArray<uint8_t> rgb = keepRgb ? OclArray<uint8_t>(rows, cols, 3, queue) : OclArray<uint8_t>();
     OclArray<float> gray(rows, cols, queue);
     OclArray<uint8_t> display = preview ? OclArray<uint8_t>(rows, cols, channels, queue) : OclArray<uint8_t>();
     cl_utils::launchOrientRowMajorToColMajor(source.clBuffer(), rgb.clBuffer(), gray.clBuffer(), display.clBuffer(), srcCols, srcRows, channels, orientation, mgr.getQueue());
@@ -351,10 +423,10 @@ std::pair<ImageOutputBuffer, ImageBuffer> orientOnDevice(const ImageOutputBuffer
 }
 
 // upload image and orient on device
-std::pair<ImageOutputBuffer, ImageBuffer> uploadOriented(const Gray8BufferIO& img, const int orientation, std::vector<uint8_t>* preview) {
+std::pair<ImageOutputBuffer, ImageBuffer> uploadOriented(const Gray8BufferIO& img, const int orientation, const bool lumaOnly, std::vector<uint8_t>* preview) {
 #if defined(_USE_CUDA_)
     const ImageOutputBuffer source(img.height(), img.width(), img.spectrum(), img.data(), CudaStreamManager::getInstance().getComputeStream());
-    return orientOnDevice(source, orientation, preview);
+    return orientOnDevice(source, orientation, lumaOnly, preview);
 #elif defined(_USE_OPENCL_)
     const cl_command_queue queue = OclQueueManager::getInstance().getQueueRaw();
     struct UnwindSync {
@@ -366,7 +438,7 @@ std::pair<ImageOutputBuffer, ImageBuffer> uploadOriented(const Gray8BufferIO& im
         }
     } sync{queue};
     const ImageOutputBuffer source = ImageOutputBuffer::fromHostAsync(img.height(), img.width(), img.spectrum(), img.data(), queue);
-    auto result = orientOnDevice(source, orientation, preview);
+    auto result = orientOnDevice(source, orientation, lumaOnly, preview);
     if (!preview)
         OclQueueManager::getInstance().getQueue().finish();
     sync.armed = false;
@@ -412,7 +484,8 @@ void InternalUtils::saveImageAtomic(const string& imagePath, const string& suffi
     output.commit();
 }
 
-void InternalUtils::saveImage(const string& imagePath, const string& suffix, const ImageOutputBuffer& watermark, const std::vector<uint8_t>& alphaChannel, [[maybe_unused]] const bool parallel) {
+void InternalUtils::saveImage(
+    const string& imagePath, const string& suffix, const ImageOutputBuffer& watermark, const std::vector<uint8_t>& alphaChannel, [[maybe_unused]] const std::function<void()>& deviceDone) {
     const string watermarkedFile = addSuffixBeforeExtension(imagePath, suffix);
     checkAlphaFormat(watermarkedFile, !alphaChannel.empty());
 #if defined(_USE_GPU_)
@@ -430,6 +503,9 @@ void InternalUtils::saveImage(const string& imagePath, const string& suffix, con
     // encode JPEG on device, download bitstream and fall back to CImg on failure
     if (!hasAlpha && hasJpegExtension(watermarkedFile)) {
         if (const std::vector<uint8_t> jpeg = nvjpeg_utils::encode(rowMajor, stream); !jpeg.empty()) {
+            rowMajor = {};
+            if (deviceDone)
+                deviceDone();
             std::ofstream file(watermarkedFile, std::ofstream::binary);
             file.write(reinterpret_cast<const char*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
             file.close();
@@ -443,22 +519,61 @@ void InternalUtils::saveImage(const string& imagePath, const string& suffix, con
     OclArray<uint8_t> rowMajor(rows, cols, channels, mgr.getQueueRaw());
     cl_utils::launchColMajorToRowMajorU8(watermark.clBuffer(), rowMajor.clBuffer(), cols, rows, channels, mgr.getQueue());
 #endif
-    Gray8BufferIO output(cols, rows, 1, hasAlpha ? 4 : channels);
-    rowMajor.toHost(output.data());
-    if (hasAlpha) {
-        const size_t planeSize = static_cast<size_t>(cols) * rows;
-        checkError(alphaChannel.size() != planeSize, "Invalid alpha plane size");
-        std::memcpy(output.data() + (3 * planeSize), alphaChannel.data(), planeSize);
-    }
-    saveCimgByExtension(output, watermarkedFile);
+    const size_t planeSize = static_cast<size_t>(cols) * rows;
+    const auto pixels = std::make_unique_for_overwrite<uint8_t[]>(planeSize * channels);
+    rowMajor.toHost(pixels.get());
+    rowMajor = {};
+    if (deviceDone)
+        deviceDone();
+    checkError(hasAlpha && alphaChannel.size() != planeSize, "Invalid alpha plane size");
+    EncoderImage image{cols, rows, hasAlpha ? 4 : channels, {}};
+    std::vector<uint8_t> interleaved(static_cast<size_t>(cols) * image.channels);
+    image.row = [&](const int y) -> const uint8_t* {
+        const size_t offset = static_cast<size_t>(y) * cols;
+        const uint8_t* const red = pixels.get() + offset;
+        if (channels == 1)
+            return red;
+        ImagePixels::interleaveRow(red, red + planeSize, red + (2 * planeSize), hasAlpha ? alphaChannel.data() + offset : nullptr, interleaved.data(), cols, image.channels);
+        return interleaved.data();
+    };
+    saveByExtension(image, watermarkedFile);
 #elif defined(_USE_EIGEN_)
-    const auto cimgToSave = watermark.isRGB() ? eigen_utils::eigenRgbToCimg(watermark.getRGB(), alphaChannel, parallel) : eigen_utils::eigenGrayToCimg(watermark.getGray(), parallel);
-    saveCimgByExtension(cimgToSave, watermarkedFile);
+    const bool isRGB = watermark.isRGB(), hasAlpha = !alphaChannel.empty();
+    const Gray8Buffer& firstPlane = isRGB ? watermark.getRGB()[0] : watermark.getGray();
+    const int rows = static_cast<int>(firstPlane.rows()), cols = static_cast<int>(firstPlane.cols());
+    const int channels = isRGB ? 3 : 1;
+    checkError(hasAlpha && (!isRGB || alphaChannel.size() != static_cast<size_t>(cols) * rows), "Invalid alpha plane size");
+    EncoderImage image{cols, rows, hasAlpha ? 4 : channels, {}};
+    // the encoders read rows, a strip reads each column of the planes once per cache line
+    constexpr int stripRows = 64;
+    const size_t stripBytes = static_cast<size_t>(cols) * stripRows;
+    std::vector<uint8_t> strip(stripBytes * channels), interleaved(static_cast<size_t>(cols) * image.channels);
+    int loadedStrip = -1;
+    image.row = [&](const int y) -> const uint8_t* {
+        if (loadedStrip != y / stripRows) {
+            loadedStrip = y / stripRows;
+            const int firstRow = loadedStrip * stripRows;
+            for (int channel = 0; channel < channels; channel++)
+                eigen_utils::eigenToRows(isRGB ? watermark.getRGB()[channel] : firstPlane, firstRow, std::min(stripRows, rows - firstRow), strip.data() + (channel * stripBytes));
+        }
+        const uint8_t* const red = strip.data() + (static_cast<size_t>(y % stripRows) * cols);
+        if (!isRGB)
+            return red;
+        ImagePixels::interleaveRow(red, red + stripBytes, red + (2 * stripBytes), hasAlpha ? alphaChannel.data() + (static_cast<size_t>(y) * cols) : nullptr, interleaved.data(), cols, image.channels);
+        return interleaved.data();
+    };
+    saveByExtension(image, watermarkedFile);
 #endif
 }
 
-ImageFileBuffer InternalUtils::loadImage(const string& imageFile, const bool captureOriginal, [[maybe_unused]] const bool parallel) {
+ImageFileBuffer InternalUtils::loadImage(const string& imageFile, const bool captureOriginal, [[maybe_unused]] const bool parallel, const bool lumaOnly, ImageFileBuffer reuse) {
     ImageFileBuffer buf;
+#if defined(_USE_EIGEN_)
+    buf.rgbImage = std::move(reuse.rgbImage);
+    buf.image = std::move(reuse.image);
+    buf.alphaChannel = std::move(reuse.alphaChannel);
+    buf.alphaChannel.clear();
+#endif
     auto& rgbImage = buf.rgbImage;
     auto& image = buf.image;
     auto& alphaChannel = buf.alphaChannel;
@@ -478,7 +593,7 @@ ImageFileBuffer InternalUtils::loadImage(const string& imageFile, const bool cap
             cols = swapAxes ? decoded->getRows() : decoded->getCols();
             if (captureOriginal)
                 buf.previewChannels = decoded->getChannels();
-            auto [rgb, gray] = orientOnDevice(*decoded, orientation, captureOriginal ? &buf.originalPreview : nullptr);
+            auto [rgb, gray] = orientOnDevice(*decoded, orientation, lumaOnly, captureOriginal ? &buf.originalPreview : nullptr);
             isRGB = !rgb.empty();
             rgbImage = std::move(rgb);
             image = std::move(gray);
@@ -489,7 +604,35 @@ ImageFileBuffer InternalUtils::loadImage(const string& imageFile, const bool cap
     }
 #endif
     int orientation = 1;
+#if defined(_USE_EIGEN_)
+    const auto rgbPlanes = [&]() -> EigenArrayU8RGB* {
+        if (lumaOnly)
+            return nullptr;
+        if (!rgbImage.isRGB())
+            rgbImage = ImageOutputBuffer(EigenArrayU8RGB());
+        return &rgbImage.getRGB();
+    };
+    // one thread converts each strip while it is still in its cache, several threads need the whole image
+    int stripOrientation = 1;
+    const ImageDecoders::StripReceiver receiver{[&](const int width, const int height, const int stripChannels, const int storedOrientation) {
+                                                    stripOrientation = storedOrientation;
+                                                    rows = storedOrientation >= 5 ? width : height;
+                                                    cols = storedOrientation >= 5 ? height : width;
+                                                    return stripChannels == 3;
+                                                },
+        [&](const Gray8BufferIO& strip, const int firstRow, const int stripRows) {
+            eigen_utils::rgbStripToEigen(strip, firstRow, stripRows, stripOrientation >= 5 ? cols : rows, rgbPlanes(), image.getGray(), stripOrientation, false);
+        }};
+    auto cimgRgb = loadImage8(imageFile, orientation, parallel || captureOriginal ? nullptr : &receiver);
+    if (cimgRgb.is_empty()) {
+        isRGB = !lumaOnly;
+        if (lumaOnly)
+            rgbImage = {};
+        return buf;
+    }
+#else
     auto cimgRgb = loadImage8(imageFile, orientation);
+#endif
     const int channels = cimgRgb.spectrum();
 #if defined(_USE_GPU_)
     // upload kernel orients image and generates preview
@@ -526,12 +669,12 @@ ImageFileBuffer InternalUtils::loadImage(const string& imageFile, const bool cap
 #endif
     std::vector<uint8_t>* devicePreview = captureOriginal && !hostImage ? &buf.originalPreview : nullptr;
     switch (channels) {
-    case 1: image = uploadOriented(cimgRgb, deviceOrientation, devicePreview).second; break;
+    case 1: image = uploadOriented(cimgRgb, deviceOrientation, lumaOnly, devicePreview).second; break;
     case 3: {
-        auto [rgb, gray] = uploadOriented(cimgRgb, deviceOrientation, devicePreview);
+        auto [rgb, gray] = uploadOriented(cimgRgb, deviceOrientation, lumaOnly, devicePreview);
+        isRGB = !rgb.empty();
         rgbImage = std::move(rgb);
         image = std::move(gray);
-        isRGB = true;
         break;
     }
     case 4: {
@@ -539,10 +682,10 @@ ImageFileBuffer InternalUtils::loadImage(const string& imageFile, const bool cap
         alphaChannel.assign(alphaPlane, alphaPlane + static_cast<size_t>(cimgRgb.width()) * cimgRgb.height());
         auto rgbView = cimgRgb.get_shared_channels(0, 2);
         ImagePixels::clearTransparent(rgbView.data(), alphaChannel.data(), alphaChannel.size());
-        auto [rgb, gray] = uploadOriented(rgbView, deviceOrientation, nullptr);
+        auto [rgb, gray] = uploadOriented(rgbView, deviceOrientation, lumaOnly, nullptr);
+        isRGB = !rgb.empty();
         rgbImage = std::move(rgb);
         image = std::move(gray);
-        isRGB = true;
         break;
     }
     case 2: throw std::runtime_error("Unsupported 2-channel grayscale+alpha image format: " + imageFile);
@@ -554,13 +697,11 @@ ImageFileBuffer InternalUtils::loadImage(const string& imageFile, const bool cap
 #endif
 #elif defined(_USE_EIGEN_)
     switch (channels) {
-    case 1: image = eigen_utils::cimgToEigenGray(cimgRgb, parallel, eigenOrientation); break;
-    case 3: {
-        auto [rgb, gray] = eigen_utils::cimgToEigenRgbAndGray(cimgRgb, parallel, eigenOrientation);
-        rgbImage = std::move(rgb);
-        image = std::move(gray);
+    case 1:
+        rgbImage = {};
+        image = eigen_utils::cimgToEigenGray(cimgRgb, parallel, eigenOrientation);
         break;
-    }
+    case 3: eigen_utils::rgbStripToEigen(cimgRgb, 0, cimgRgb.height(), cimgRgb.height(), rgbPlanes(), image.getGray(), eigenOrientation, parallel); break;
     case 4: {
         const uint8_t* alphaPlane = cimgRgb.data(0, 0, 0, 3);
         alphaChannel.assign(alphaPlane, alphaPlane + static_cast<size_t>(cimgRgb.width()) * cimgRgb.height());
@@ -569,14 +710,14 @@ ImageFileBuffer InternalUtils::loadImage(const string& imageFile, const bool cap
             ImagePixels::clearTransparent(rgbView.data(), alphaChannel.data(), alphaChannel.size());
         else
             ImagePixels::clearTransparentSerial(rgbView.data(), alphaChannel.data(), alphaChannel.size());
-        auto [rgb, gray] = eigen_utils::cimgToEigenRgbAndGray(rgbView, parallel);
-        rgbImage = std::move(rgb);
-        image = std::move(gray);
+        eigen_utils::rgbStripToEigen(rgbView, 0, rgbView.height(), rgbView.height(), rgbPlanes(), image.getGray(), 1, parallel);
         break;
     }
     case 2: throw std::runtime_error("Unsupported 2-channel grayscale+alpha image format: " + imageFile);
     default: throw std::runtime_error("Invalid image dimensions");
     }
+    if (lumaOnly)
+        rgbImage = {};
     isRGB = rgbImage.isRGB();
 #endif
     return buf;

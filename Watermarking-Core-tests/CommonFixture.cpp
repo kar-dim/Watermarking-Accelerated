@@ -1145,6 +1145,26 @@ class WatermarkTest : public ::testing::Test {
 };
 
 #if defined(_USE_OPENCL_)
+// the first test, later ones already gave the device a context for video
+TEST(OpenCLContextTest, ImageOnlyContextsWorkNextToVideoContexts) {
+    const auto embedded = [](ImageSession* session) {
+        loadImage(session, colorImage.string());
+        return embedAndRead(session).pixels;
+    };
+    OclQueueManager::initialize(0, nullptr, false);
+    ImageHandle early = createImageSession(defaultPassword, defaultP, defaultPsnr);
+    const auto expected = embedded(early.get());
+    OclQueueManager::initialize(0);
+    const auto video = OclQueueManager::current();
+    EXPECT_TRUE(embedded(early.get()) == expected);
+    ImageHandle late = createImageSession(defaultPassword, defaultP, defaultPsnr);
+    EXPECT_TRUE(embedded(late.get()) == expected);
+    OclQueueManager::initialize(0, nullptr, false);
+    EXPECT_EQ(OclQueueManager::current(), video);
+}
+#endif
+
+#if defined(_USE_OPENCL_)
 TEST(VideoDeviceIdentityTest, MatchesPhysicalDevicesRatherThanEnumerationIndices) {
     using namespace video_utils;
     VideoDeviceIdentity first, second, unknown;
@@ -1916,7 +1936,7 @@ TEST(BufferSizeTest, RejectsOverflowBeforeAllocating) {
     EXPECT_THROW(checkedElements(32768, 32768, 3), std::length_error);
     EXPECT_THROW(checkedElements(-1, 1), std::invalid_argument);
     EXPECT_THROW(checkedProduct(std::numeric_limits<size_t>::max(), 2), std::length_error);
-    EXPECT_THROW(checkedPowerOfTwo(std::numeric_limits<size_t>::max()), std::length_error);
+    EXPECT_THROW(checkedPooledSize(std::numeric_limits<size_t>::max()), std::length_error);
     EXPECT_THROW(checkImageDimensions(std::numeric_limits<unsigned int>::max(), 3), std::invalid_argument);
     EXPECT_NO_THROW(checkVideoPitch(2160, 3840, 4096));
     EXPECT_THROW(checkVideoPitch(2160, 3840, 1 << 30), std::length_error);
@@ -6854,6 +6874,8 @@ TEST_F(WatermarkTest, HardwareProbeSkipsLeadingInvalidNonKeyPackets) {
 #include "VideoBatchSchedulerTests.hpp"
 
 #include "ImageBatchTests.hpp"
+
+#include "ImageLoadTests.hpp"
 
 #if defined(_USE_GPU_)
 TEST_F(WatermarkTest, VideoBatchRetriesDeviceSpecificEncoderOptions) {

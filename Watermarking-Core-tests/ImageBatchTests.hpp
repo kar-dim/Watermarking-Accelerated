@@ -221,7 +221,7 @@ TEST_F(WatermarkTest, ImageBatchReturnsIdleCudaBuffersAfterCompletionAndCancel) 
 #endif
 
 TEST_F(WatermarkTest, ImageSaveBudgetAllowsOversizedImagesOneAtATime) {
-    ImageSaver saver(3, 1);
+    ImageSaver saver(3, {.device = 1, .host = 1});
     for (std::size_t id = 0; id < 5; ++id) {
         loadImage(session.get(), colorImage.string());
         embedImage(session.get());

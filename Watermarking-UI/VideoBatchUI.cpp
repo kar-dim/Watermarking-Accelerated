@@ -80,7 +80,10 @@ void WatermarkingUI::createVideoBatchTab() {
     for (int device = 0; device < static_cast<int>(availableDevices.size()); ++device)
         videoBatchDevices->addDevice(QString::fromStdString(availableDevices[device]), device, device == (deviceComboBox ? deviceComboBox->currentIndex() : 0));
     form->addRow("Devices", videoBatchDevices);
-    videoBatchDevices->selectionChanged = [this] { updateVideoBatchSelection(); };
+    videoBatchDevices->selectionChanged = [this] {
+        updateVideoBatchSelection();
+        prepareDevices(videoBatchSettings.p->currentData().toInt());
+    };
     videoBatchAcceleration = new QCheckBox("Accelerate final video", videoBatchInputs);
     videoBatchAcceleration->setObjectName("videoBatchAcceleration");
     videoBatchAcceleration->setChecked(true);

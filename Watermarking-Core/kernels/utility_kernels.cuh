@@ -110,9 +110,11 @@ __global__ void orientRowMajorToColMajor(
                 const uint8_t r = tile[0][source.y][source.x];
                 const uint8_t g = tile[1][source.y][source.x];
                 const uint8_t b = tile[2][source.y][source.x];
-                rgbDst[idx] = r;
-                rgbDst[planeSize + idx] = g;
-                rgbDst[2 * planeSize + idx] = b;
+                if (rgbDst) {
+                    rgbDst[idx] = r;
+                    rgbDst[planeSize + idx] = g;
+                    rgbDst[2 * planeSize + idx] = b;
+                }
                 grayDst[idx] = static_cast<float>(r) * CommonUtils::kLumaR + static_cast<float>(g) * CommonUtils::kLumaG + static_cast<float>(b) * CommonUtils::kLumaB;
             } else {
                 grayDst[idx] = static_cast<float>(tile[0][source.y][source.x]);

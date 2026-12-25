@@ -695,7 +695,7 @@ int main(const int argc, char* argv[]) {
         }
         // batch workers choose their own devices, avoid an unused main-thread GPU context
         if (!videoBatch && !imageBatch)
-            initializeEnvironment(options.GetInteger("compute", "gpu_device_id", 0));
+            initializeEnvironment(options.GetInteger("compute", "gpu_device_id", 0), !videoFile.empty());
         const float psnr = options.GetFloat("global", "psnr", 40.0f);
         if (!std::isfinite(psnr) || psnr <= 0)
             throw std::runtime_error("PSNR must be a finite number greater than 0");

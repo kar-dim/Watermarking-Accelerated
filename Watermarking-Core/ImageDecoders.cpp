@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <immintrin.h>
@@ -20,6 +21,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <jpeglib.h>
 #include <png.h>
@@ -83,6 +85,34 @@ void splitRow(const uint8_t* row, const uint32_t y, Gray8BufferIO& image) {
     }
 }
 
+// decoded rows go to a whole image or in strips to the receiver
+class RowOutput {
+  public:
+    RowOutput(Gray8BufferIO& image, const ImageDecoders::StripReceiver* receiver) : image(image), receiver(receiver) {}
+
+    void start(const uint32_t width, const uint32_t height, const int channels, const int orientation) {
+        constexpr uint32_t stripRows = 64;
+        imageRows = height;
+        inStrips = receiver && receiver->start(static_cast<int>(width), static_cast<int>(height), channels, orientation);
+        image.assign(width, inStrips ? std::min(stripRows, height) : height, 1, channels);
+    }
+
+    void write(const uint8_t* samples, const uint32_t y) {
+        const uint32_t stripRow = inStrips ? y % image.height() : y;
+        splitRow(samples, stripRow, image);
+        if (inStrips && (stripRow + 1 == static_cast<uint32_t>(image.height()) || y + 1 == imageRows))
+            receiver->next(image, static_cast<int>(y - stripRow), static_cast<int>(stripRow) + 1);
+    }
+
+    bool strips() const { return inStrips; }
+
+  private:
+    Gray8BufferIO& image;
+    const ImageDecoders::StripReceiver* receiver;
+    uint32_t imageRows = 0;
+    bool inStrips = false;
+};
+
 void readPngBytes(png_structp png, png_bytep destination, const png_size_t size) {
     if (!readBytes(*static_cast<std::istream*>(png_get_io_ptr(png)), destination, size))
         png_error(png, "the file is incomplete");
@@ -143,8 +173,12 @@ struct JpegReader {
     std::jmp_buf failure{};
     char message[JMSG_LENGTH_MAX]{};
     std::vector<uint8_t> row;
+    // BUG fix: the libjpeg DLL has another C runtime in Debug builds and cannot read a FILE of this program
+    jpeg_source_mgr source{};
+    std::FILE* file;
+    std::vector<uint8_t> input;
 
-    JpegReader() = default;
+    explicit JpegReader(std::FILE* file) : file(file), input(size_t{1} << 18) {}
     JpegReader(const JpegReader&) = delete;
     JpegReader& operator=(const JpegReader&) = delete;
     ~JpegReader() { jpeg_destroy_decompress(&info); }
@@ -157,6 +191,29 @@ void failJpeg(j_common_ptr info) {
 }
 void ignoreJpegWarning(j_common_ptr) {}
 
+boolean fillJpegInput(j_decompress_ptr info) {
+    auto& reader = *static_cast<JpegReader*>(info->client_data);
+    size_t bytes = std::fread(reader.input.data(), 1, reader.input.size(), reader.file);
+    if (bytes == 0) {
+        // the rows of a truncated file end here, an end marker lets libjpeg finish the image
+        reader.input[bytes++] = 0xFF;
+        reader.input[bytes++] = JPEG_EOI;
+    }
+    info->src->next_input_byte = reader.input.data();
+    info->src->bytes_in_buffer = bytes;
+    return TRUE;
+}
+
+void skipJpegInput(j_decompress_ptr info, const long count) {
+    size_t bytes = count > 0 ? static_cast<size_t>(count) : 0;
+    while (bytes > info->src->bytes_in_buffer) {
+        bytes -= info->src->bytes_in_buffer;
+        fillJpegInput(info);
+    }
+    info->src->next_input_byte += bytes;
+    info->src->bytes_in_buffer -= bytes;
+}
+
 // a few bytes per scan can keep the decoder busy for minutes
 void limitJpegScans(j_common_ptr info) {
     constexpr int maxScans = 100;
@@ -168,7 +225,7 @@ void limitJpegScans(j_common_ptr info) {
 }
 
 // libjpeg errors longjmp, keep local objects trivially destructible
-bool readJpeg(JpegReader& reader, std::FILE* file, Gray8BufferIO& image) {
+bool readJpeg(JpegReader& reader, const int orientation, RowOutput& output) {
     jpeg_decompress_struct& info = reader.info;
     info.err = jpeg_std_error(&reader.errors);
     info.err->error_exit = failJpeg;
@@ -179,21 +236,26 @@ bool readJpeg(JpegReader& reader, std::FILE* file, Gray8BufferIO& image) {
     jpeg_create_decompress(&info);
     reader.progress.progress_monitor = limitJpegScans;
     info.progress = &reader.progress;
-    jpeg_stdio_src(&info, file);
+    reader.source.init_source = [](j_decompress_ptr) {};
+    reader.source.fill_input_buffer = fillJpegInput;
+    reader.source.skip_input_data = skipJpegInput;
+    reader.source.resync_to_restart = jpeg_resync_to_restart;
+    reader.source.term_source = [](j_decompress_ptr) {};
+    info.src = &reader.source;
     jpeg_read_header(&info, TRUE);
     checkError(info.num_components == 4, "Unsupported image: CMYK JPEG, only grayscale and RGB JPEG images are supported");
     checkError(info.num_components != 1 && info.num_components != 3, "Unsupported image: JPEG with " + std::to_string(info.num_components) + " components");
     // libjpeg allocates whole progressive images when it starts
     InternalUtils::checkImageDimensions(info.image_height, info.image_width);
     jpeg_start_decompress(&info);
-    image.assign(info.output_width, info.output_height, 1, info.output_components);
+    output.start(info.output_width, info.output_height, info.output_components, orientation);
     // libjpeg-turbo writes aligned rows OVER the cache, let's start one byte later to keep them cached (for splitRow)
     reader.row.resize((static_cast<size_t>(info.output_width) * info.output_components) + 1);
     while (info.output_scanline < info.output_height) {
         const JDIMENSION y = info.output_scanline;
         JSAMPROW row = reader.row.data() + 1;
         jpeg_read_scanlines(&info, &row, 1);
-        splitRow(row, y, image);
+        output.write(row, y);
     }
     jpeg_finish_decompress(&info);
     return true;
@@ -238,6 +300,280 @@ int chunkOrientation(std::istream& file, const char* wanted, const uint32_t trai
         file.seekg(static_cast<std::streamoff>(*size) + trailer, std::ios::cur);
     }
     return 1;
+}
+
+// PNG row filters for 3 or 4 byte pixels, rows need spare bytes because every load and store takes 4 or 32 bytes
+template <int Channels>
+struct PngFilters {
+    static constexpr size_t spareBytes = 32;
+
+    static __m128i load(const uint8_t* bytes) { return _mm_loadu_si32(bytes); }
+    static __m128i loadWide(const uint8_t* bytes) { return _mm_cvtepu8_epi16(load(bytes)); }
+    static void store(uint8_t* bytes, const __m128i pixel) { _mm_storeu_si32(bytes, pixel); }
+    static void storeWide(uint8_t* bytes, const __m128i pixel) { store(bytes, _mm_packus_epi16(pixel, pixel)); }
+
+    static void subtract(const uint8_t* in, uint8_t* out, const size_t width) {
+        __m128i left = _mm_setzero_si128();
+        for (size_t x = 0; x < width * Channels; x += Channels) {
+            left = _mm_add_epi8(left, load(in + x));
+            store(out + x, left);
+        }
+    }
+
+    static void up(const uint8_t* in, const uint8_t* above, uint8_t* out, const size_t width) {
+        for (size_t x = 0; x < width * Channels; x += 32)
+            _mm256_storeu_si256(
+                reinterpret_cast<__m256i*>(out + x), _mm256_add_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + x)), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(above + x))));
+    }
+
+    static void average(const uint8_t* in, const uint8_t* above, uint8_t* out, const size_t width) {
+        __m128i left = _mm_setzero_si128();
+        for (size_t x = 0; x < width * Channels; x += Channels) {
+            const __m128i top = load(above + x);
+            // _mm_avg_epu8 rounds up, PNG rounds down
+            const __m128i mean = _mm_sub_epi8(_mm_avg_epu8(left, top), _mm_and_si128(_mm_xor_si128(left, top), _mm_set1_epi8(1)));
+            left = _mm_add_epi8(mean, load(in + x));
+            store(out + x, left);
+        }
+    }
+
+    static __m128i paethPixel(const __m128i left, const __m128i above, const __m128i aboveLeft, const __m128i filtered) {
+        const __m128i leftChange = _mm_sub_epi16(above, aboveLeft), aboveChange = _mm_sub_epi16(left, aboveLeft);
+        const __m128i leftError = _mm_abs_epi16(leftChange), aboveError = _mm_abs_epi16(aboveChange), cornerError = _mm_abs_epi16(_mm_add_epi16(leftChange, aboveChange));
+        const __m128i smallest = _mm_min_epi16(cornerError, _mm_min_epi16(leftError, aboveError));
+        const __m128i aboveOrCorner = _mm_blendv_epi8(aboveLeft, above, _mm_cmpeq_epi16(smallest, aboveError));
+        return _mm_add_epi8(filtered, _mm_blendv_epi8(aboveOrCorner, left, _mm_cmpeq_epi16(smallest, leftError)));
+    }
+
+    static void paeth(const uint8_t* in, const uint8_t* above, uint8_t* out, const size_t width) {
+        __m128i left = _mm_setzero_si128(), aboveLeft = left;
+        for (size_t x = 0; x < width * Channels; x += Channels) {
+            const __m128i top = loadWide(above + x);
+            left = paethPixel(left, top, aboveLeft, loadWide(in + x));
+            aboveLeft = top;
+            storeWide(out + x, left);
+        }
+    }
+
+    // every pixel waits for its left neighbor, a second row one pixel behind the first fills the waiting time
+    static void paethPair(const uint8_t* in0, const uint8_t* in1, const uint8_t* above, uint8_t* out0, uint8_t* out1, const size_t width) {
+        const __m128i zero = _mm_setzero_si128();
+        __m128i aboveLeft0 = loadWide(above), left0 = paethPixel(zero, aboveLeft0, zero, loadWide(in0)), left1 = zero, aboveLeft1 = zero;
+        storeWide(out0, left0);
+        for (size_t x = Channels; x < width * Channels; x += Channels) {
+            // the pixel above the second row stays in a register, reading back a fresh store is slow
+            const __m128i above1 = left0, above0 = loadWide(above + x);
+            left0 = paethPixel(left0, above0, aboveLeft0, loadWide(in0 + x));
+            aboveLeft0 = above0;
+            left1 = paethPixel(left1, above1, aboveLeft1, loadWide(in1 + x - Channels));
+            aboveLeft1 = above1;
+            storeWide(out0 + x, left0);
+            storeWide(out1 + x - Channels, left1);
+        }
+        const size_t last = (width - 1) * Channels;
+        storeWide(out1 + last, paethPixel(left1, left0, aboveLeft1, loadWide(in1 + last)));
+    }
+};
+
+// decoder for plain 8-bit RGB and RGBA files, libpng inflates and filters one row at a time and needs twice as long
+// "decode" returns false for anything unusual, libpng then decodes the file or reports the error
+class PlainPngReader {
+  public:
+    explicit PlainPngReader(const string& imageFile) : file(std::fopen(imageFile.c_str(), "rb"), std::fclose), input(size_t{1} << 18) {
+        if (file)
+            std::setvbuf(file.get(), nullptr, _IOFBF, input.size());
+    }
+
+    int orientation = 1;
+
+    bool decode(RowOutput& output) {
+        if (!file || !readHeader())
+            return false;
+        while (!isChunk("IDAT"))
+            if (!skipAncillaryChunk())
+                return false;
+        const int storedOrientation = orientation;
+        output.start(width, height, channels, orientation);
+        if (!(channels == 3 ? decodeRows<3>(output) : decodeRows<4>(output)) || !finishStream())
+            return false;
+        while (!isChunk("IEND"))
+            if (!skipAncillaryChunk())
+                return false;
+        // the receiver got a different orientation
+        return size == 0 && finishChunk() && !(output.strips() && orientation != storedOrientation);
+    }
+
+  private:
+    struct Inflater {
+        z_stream stream{};
+        const bool ready = inflateInit(&stream) == Z_OK;
+        Inflater() = default;
+        Inflater(const Inflater&) = delete;
+        Inflater& operator=(const Inflater&) = delete;
+        ~Inflater() { inflateEnd(&stream); }
+    };
+
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file;
+    std::vector<uint8_t> input;
+    Inflater inflater;
+    uint32_t width = 0, height = 0;
+    int channels = 0;
+    // the current chunk, "size" is the unread part of its data
+    char name[4]{};
+    uint32_t size = 0;
+    uLong crc = 0;
+    bool foundExif = false, dataEnded = false, streamEnded = false;
+
+    bool isChunk(const char* wanted) const { return std::memcmp(name, wanted, sizeof(name)) == 0; }
+
+    bool read(uint8_t* destination, const size_t bytes) { return std::fread(destination, 1, bytes, file.get()) == bytes; }
+
+    bool readData(uint8_t* destination, const uint32_t bytes) {
+        if (!read(destination, bytes))
+            return false;
+        crc = crc32(crc, destination, bytes);
+        size -= bytes;
+        return true;
+    }
+
+    bool startChunk() {
+        uint8_t header[8];
+        if (!read(header, sizeof(header)))
+            return false;
+        size = be32(header);
+        std::memcpy(name, header + 4, sizeof(name));
+        crc = crc32(0, header + 4, sizeof(name));
+        return size <= PNG_UINT_31_MAX && std::ranges::all_of(name, [](const char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); });
+    }
+
+    bool finishChunk() {
+        uint8_t stored[4];
+        return read(stored, sizeof(stored)) && be32(stored) == crc;
+    }
+
+    bool readHeader() {
+        uint8_t signature[8], header[13];
+        if (!read(signature, sizeof(signature)) || png_sig_cmp(signature, 0, sizeof(signature)) != 0 || !startChunk() || !isChunk("IHDR") || size != sizeof(header) ||
+            !readData(header, sizeof(header)) || !finishChunk())
+            return false;
+        width = be32(header);
+        height = be32(header + 4);
+        const uint8_t bits = header[8], color = header[9];
+        channels = color == PNG_COLOR_TYPE_RGB ? 3 : 4;
+        // compression, filter and interlace method
+        const bool plain = bits == 8 && (color == PNG_COLOR_TYPE_RGB || color == PNG_COLOR_TYPE_RGB_ALPHA) && header[10] == 0 && header[11] == 0 && header[12] == PNG_INTERLACE_NONE;
+        constexpr uint64_t maxBytes = 1u << 30;
+        return plain && width > 0 && height > 0 && width <= PNG_USER_WIDTH_MAX && height <= PNG_USER_HEIGHT_MAX && static_cast<uint64_t>(width) * height * 4 <= maxBytes && inflater.ready &&
+               startChunk();
+    }
+
+    // skips the current chunk and starts the next one
+    bool skipAncillaryChunk() {
+        constexpr uint32_t maxBytes = 1u << 20;
+        const bool critical = (name[0] & 0x20) == 0;
+        if (critical || size > maxBytes || isChunk("tRNS"))
+            return false;
+        std::vector<uint8_t> data(size);
+        if (!readData(data.data(), size) || !finishChunk())
+            return false;
+        if (isChunk("eXIf") && !std::exchange(foundExif, true))
+            orientation = exifOrientation(std::move(data));
+        return startChunk();
+    }
+
+    // inflate copies its window on every call, joining the small IDAT chunks saves a third of its time
+    bool fillInput() {
+        uint32_t filled = 0;
+        while (filled < input.size() && !dataEnded) {
+            if (size == 0) {
+                if (!finishChunk() || !startChunk())
+                    return false;
+                dataEnded = !isChunk("IDAT");
+                continue;
+            }
+            const uint32_t bytes = std::min(size, static_cast<uint32_t>(input.size()) - filled);
+            if (!readData(input.data() + filled, bytes))
+                return false;
+            filled += bytes;
+        }
+        inflater.stream.next_in = input.data();
+        inflater.stream.avail_in = filled;
+        return true;
+    }
+
+    bool inflateBytes(uint8_t* destination, const size_t bytes) {
+        z_stream& stream = inflater.stream;
+        stream.next_out = destination;
+        stream.avail_out = static_cast<uInt>(bytes);
+        while (stream.avail_out > 0 && !streamEnded) {
+            if (stream.avail_in == 0 && !dataEnded && !fillInput())
+                return false;
+            const int status = inflate(&stream, Z_NO_FLUSH);
+            streamEnded = status == Z_STREAM_END;
+            if (status != Z_OK && !streamEnded)
+                return false;
+        }
+        return stream.avail_out == 0;
+    }
+
+    // no data may follow the last row
+    bool finishStream() {
+        uint8_t extra = 0;
+        if (!streamEnded && (inflateBytes(&extra, 1) || !streamEnded))
+            return false;
+        return inflater.stream.avail_in == 0 && (dataEnded || (fillInput() && inflater.stream.avail_in == 0));
+    }
+
+    template <int Channels>
+    bool decodeRows(RowOutput& output) {
+        using Filters = PngFilters<Channels>;
+        constexpr uint32_t windowRows = 32;
+        const size_t rowBytes = static_cast<size_t>(width) * Channels;
+        // every row starts with its filter
+        const size_t storedBytes = rowBytes + 1;
+        std::vector<uint8_t> window((storedBytes * std::min(windowRows, height)) + Filters::spareBytes);
+        std::vector<uint8_t> above(rowBytes + Filters::spareBytes), row(above.size()), nextRow(above.size());
+        for (uint32_t first = 0; first < height; first += windowRows) {
+            const uint32_t rows = std::min(windowRows, height - first);
+            if (!inflateBytes(window.data(), storedBytes * rows))
+                return false;
+            for (uint32_t y = 0; y < rows; ++y) {
+                const uint8_t* const stored = window.data() + (y * storedBytes);
+                const uint8_t* const in = stored + 1;
+                switch (*stored) {
+                case PNG_FILTER_VALUE_NONE: std::copy_n(in, rowBytes, row.data()); break;
+                case PNG_FILTER_VALUE_SUB: Filters::subtract(in, row.data(), width); break;
+                case PNG_FILTER_VALUE_UP: Filters::up(in, above.data(), row.data(), width); break;
+                case PNG_FILTER_VALUE_AVG: Filters::average(in, above.data(), row.data(), width); break;
+                case PNG_FILTER_VALUE_PAETH:
+                    if (y + 1 < rows && stored[storedBytes] == PNG_FILTER_VALUE_PAETH) {
+                        Filters::paethPair(in, in + storedBytes, above.data(), row.data(), nextRow.data(), width);
+                        output.write(row.data(), first + y);
+                        ++y;
+                        row.swap(nextRow);
+                    } else
+                        Filters::paeth(in, above.data(), row.data(), width);
+                    break;
+                default: return false;
+                }
+                output.write(row.data(), first + y);
+                above.swap(row);
+            }
+        }
+        return true;
+    }
+};
+
+int pngOrientation(std::istream& file) {
+    file.clear();
+    file.seekg(8);
+    return chunkOrientation(file, "eXIf", 4, [&file](char* name) -> std::optional<uint32_t> {
+        uint8_t header[8];
+        if (!readBytes(file, header, sizeof(header)))
+            return std::nullopt;
+        std::memcpy(name, header + 4, 4);
+        return be32(header);
+    });
 }
 
 struct TiffCloser {
@@ -349,25 +685,35 @@ std::array<std::array<uint8_t, 256>, 3> tiffSampleMaps(TIFF* tiff, const uint16_
 }
 } // namespace
 
-Gray8BufferIO ImageDecoders::loadPng(const string& imageFile) {
+Gray8BufferIO ImageDecoders::loadPng(const string& imageFile, int& orientation, const StripReceiver* receiver) {
+    Gray8BufferIO image;
+    {
+        PlainPngReader reader(imageFile);
+        RowOutput output(image, receiver);
+        if (reader.decode(output)) {
+            orientation = reader.orientation;
+            return output.strips() ? Gray8BufferIO() : std::move(image);
+        }
+    }
     std::ifstream file(imageFile, std::ios::binary);
     PngReader reader;
     checkError(!reader.info, "Unable to initialize the PNG decoder");
     png_set_read_fn(reader.png, static_cast<std::istream*>(&file), readPngBytes);
-    Gray8BufferIO image;
     const bool complete = readPng(reader, image);
     checkError(!complete, "The PNG image is damaged (" + reader.message + "): " + imageFile);
+    orientation = pngOrientation(file);
     return image;
 }
 
-Gray8BufferIO ImageDecoders::loadJpeg(const string& imageFile) {
+Gray8BufferIO ImageDecoders::loadJpeg(const string& imageFile, const int orientation, const StripReceiver* receiver) {
     const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(imageFile.c_str(), "rb"), std::fclose);
     checkError(!file, "Cannot open image: " + imageFile);
-    JpegReader reader;
+    JpegReader reader(file.get());
     Gray8BufferIO image;
-    const bool complete = readJpeg(reader, file.get(), image);
+    RowOutput output(image, receiver);
+    const bool complete = readJpeg(reader, orientation, output);
     checkError(!complete, "The JPEG image is damaged (" + string(reader.message) + "): " + imageFile);
-    return image;
+    return output.strips() ? Gray8BufferIO() : std::move(image);
 }
 
 Gray8BufferIO ImageDecoders::loadBmp(const string& imageFile) {
@@ -557,18 +903,6 @@ Gray8BufferIO ImageDecoders::loadTiff(const string& imageFile, int& orientation)
     return image;
 }
 
-int ImageDecoders::pngOrientation(std::istream& file) {
-    file.clear();
-    file.seekg(8);
-    return chunkOrientation(file, "eXIf", 4, [&file](char* name) -> std::optional<uint32_t> {
-        uint8_t header[8];
-        if (!readBytes(file, header, sizeof(header)))
-            return std::nullopt;
-        std::memcpy(name, header + 4, 4);
-        return be32(header);
-    });
-}
-
 int ImageDecoders::webpOrientation(std::istream& file) {
     file.clear();
     file.seekg(12);
@@ -581,6 +915,28 @@ int ImageDecoders::webpOrientation(std::istream& file) {
         const uint32_t size = le32(header + 4);
         return size + (size & 1);
     });
+}
+
+size_t ImageDecoders::pixelCount(const string& imageFile) {
+    std::ifstream file(imageFile, std::ios::binary);
+    uint8_t header[26];
+    if (!readBytes(file, header, sizeof(header)))
+        return 0;
+    const auto product = [](const uint32_t width, const uint32_t height) { return static_cast<size_t>(width) * height; };
+    if (std::memcmp(header, "\x89PNG\r\n\x1a\n", 8) == 0)
+        return product(be32(header + 16), be32(header + 20));
+    if (header[0] == 'B' && header[1] == 'M' && le32(header + 14) >= 40)
+        return product(le32(header + 18), static_cast<uint32_t>(std::abs(static_cast<int64_t>(static_cast<int32_t>(le32(header + 22))))));
+    if (header[0] != 0xFF || header[1] != 0xD8)
+        return 0;
+    file.seekg(2);
+    for (uint8_t segment[9]; readBytes(file, segment, sizeof(segment)) && segment[0] == 0xFF;) {
+        const uint8_t marker = segment[1];
+        if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC)
+            return product((segment[7] << 8) | segment[8], (segment[5] << 8) | segment[6]);
+        file.seekg(((segment[2] << 8) | segment[3]) + 2 - static_cast<int>(sizeof(segment)), std::ios::cur);
+    }
+    return 0;
 }
 
 bool ImageDecoders::jpegStoresRgb(const uint8_t* jpeg, const size_t size) {

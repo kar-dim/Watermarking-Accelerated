@@ -4,12 +4,12 @@
 #include "opencl_init.h"
 #include <cstdint>
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <unordered_map>
 #include <vector>
 
 /*!
@@ -30,7 +30,8 @@ class OclQueueManager {
     OclQueueManager() = default;
 
     static inline std::mutex registryMutex;
-    static inline std::unordered_map<cl_device_id, std::shared_ptr<OclQueueManager>> devices;
+    // the flag tells if the context was created for video
+    static inline std::map<std::pair<cl_device_id, bool>, std::shared_ptr<OclQueueManager>> devices;
     static inline std::atomic<uint64_t> nextGeneration{0};
     // each worker selects its own device without changing another worker's context
     static inline thread_local std::shared_ptr<OclQueueManager> selected;
@@ -54,7 +55,8 @@ class OclQueueManager {
     }
 
   public:
-    static void initialize(int deviceIndex = 0, cl_device_id expected = nullptr) {
+    // without video there is no D3D11 device, creating it takes longer than embedding many images
+    static void initialize(int deviceIndex = 0, cl_device_id expected = nullptr, const bool video = true) {
         const auto gpus = enumerateGpuDevices();
         if (gpus.empty())
             throw std::runtime_error("No OpenCL GPU devices found.");
@@ -64,14 +66,16 @@ class OclQueueManager {
         if (expected && gpus[deviceIndex].second() != expected)
             throw std::runtime_error("The selected OpenCL adapter changed before initialization");
         std::lock_guard lock(registryMutex);
-        const auto found = devices.find(gpus[deviceIndex].second());
-        if (found != devices.end()) {
-            selected = found->second;
-            return;
+        for (const bool forVideo : {true, video}) {
+            const auto found = devices.find({gpus[deviceIndex].second(), forVideo});
+            if (found != devices.end()) {
+                selected = found->second;
+                return;
+            }
         }
         auto next = std::shared_ptr<OclQueueManager>(new OclQueueManager());
         auto& mgr = *next;
-        auto nextInterop = OclVideoInterop::create(gpus[deviceIndex].first(), gpus[deviceIndex].second());
+        auto nextInterop = video ? OclVideoInterop::create(gpus[deviceIndex].first(), gpus[deviceIndex].second()) : nullptr;
         cl::Context nextContext = nextInterop ? cl::Context(nextInterop->context(), true) : cl::Context(gpus[deviceIndex].second);
         cl::CommandQueue nextQueue(nextContext, gpus[deviceIndex].second, 0);
         mgr.contextGeneration = ++nextGeneration;
@@ -82,7 +86,7 @@ class OclQueueManager {
         mgr.queue = std::move(nextQueue);
         mgr.videoInterop = std::move(nextInterop);
         mgr.pool.setCapacity(mgr.device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>());
-        devices.emplace(mgr.device(), next);
+        devices.emplace(std::pair(mgr.device(), video), next);
         selected = std::move(next);
     }
 

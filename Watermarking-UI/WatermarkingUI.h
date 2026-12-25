@@ -63,6 +63,7 @@ class WatermarkingUI : public QMainWindow {
         QWidget* psnrColumn = nullptr;
     };
     QWidget* createSettingsRow(SettingsControls& controls, QWidget* parent);
+    void prepareDevices(int p) const;
     // helper methods for settings management and UI workflow actions
     ImageOptions imageOptions(bool batch) const;
     void setBusy(bool busy);

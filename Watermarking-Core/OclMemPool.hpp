@@ -8,7 +8,7 @@
 
 /*!
  *  \brief  Free-list OpenCL buffer pool owned by one device context
- *          Allocations round to powers of 2 for bucket reuse, capped by free VRAM
+ *          Allocations round to 2 sizes per power of 2 for bucket reuse, capped by free VRAM
  *  \author Dimitris Karatzas
  */
 class OclMemPool {
@@ -35,7 +35,7 @@ class OclMemPool {
     void setCapacity(const size_t vramBytes) { maxPoolBytes = std::clamp<size_t>(vramBytes / 8, 1, 512ull << 20); }
 
     cl_mem acquire(const size_t bytes, cl_context ctx) {
-        const size_t rounded = InternalUtils::checkedPowerOfTwo(bytes);
+        const size_t rounded = InternalUtils::checkedPooledSize(bytes);
         std::lock_guard lock(mtx);
         auto it = memList.find(rounded);
         if (it != memList.end()) {
@@ -58,7 +58,7 @@ class OclMemPool {
     void release(const size_t bytes, cl_mem m) noexcept {
         if (!m)
             return;
-        const size_t rounded = std::bit_ceil(bytes);
+        const size_t rounded = InternalUtils::pooledSize(bytes);
         std::lock_guard lock(mtx);
         if (maxPoolBytes > 0 && (rounded > maxPoolBytes || pooledBytes > maxPoolBytes - rounded)) {
             clReleaseMemObject(m);

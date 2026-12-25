@@ -2,7 +2,6 @@
 #include "CheckedSize.hpp"
 #include "CudaCheck.hpp"
 #include <algorithm>
-#include <bit>
 #include <cuda_runtime.h>
 #include <mutex>
 #include <string>
@@ -10,7 +9,7 @@
 
 /*!
  *  \brief  Free-list CUDA device pool owned by CudaStreamManager
- *          Allocations round to powers of 2 for bucket reuse, capped by free VRAM
+ *          Allocations round to 2 sizes per power of 2 for bucket reuse, capped by free VRAM
  *  \author Dimitris Karatzas
  */
 class CudaMemPool {
@@ -41,7 +40,7 @@ class CudaMemPool {
     }
 
     void* acquire(const size_t bytes, cudaStream_t stream) {
-        const size_t rounded = InternalUtils::checkedPowerOfTwo(bytes);
+        const size_t rounded = InternalUtils::checkedPooledSize(bytes);
         std::lock_guard lock(mtx);
         auto it = memList.find(rounded);
         if (it != memList.end()) {
@@ -66,7 +65,7 @@ class CudaMemPool {
     void release(const size_t bytes, void* ptr, cudaStream_t stream) noexcept {
         if (!ptr)
             return;
-        const size_t rounded = std::bit_ceil(bytes);
+        const size_t rounded = InternalUtils::pooledSize(bytes);
         std::lock_guard lock(mtx);
         if (maxPoolBytes > 0 && (rounded > maxPoolBytes || pooledBytes > maxPoolBytes - rounded)) {
             cudaFreeAsync(ptr, stream);

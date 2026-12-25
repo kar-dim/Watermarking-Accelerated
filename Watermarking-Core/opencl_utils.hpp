@@ -101,6 +101,9 @@ struct DeviceProgramCache {
         return programs[key];
     }
 };
+// builds and caches the watermark kernels of p for the selected device
+void prepareWatermarkKernels(int p);
+
 using UtilityKernelCache = DeviceProgramCache<buildUtilityKernels>;
 using GenerationKernelCache = DeviceProgramCache<buildGenerationKernels>;
 

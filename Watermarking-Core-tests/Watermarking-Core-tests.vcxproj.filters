@@ -20,6 +20,9 @@
     <ClInclude Include="ImageBatchTests.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="ImageLoadTests.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="VideoBatchSchedulerTests.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>

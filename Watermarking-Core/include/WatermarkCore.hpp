@@ -54,7 +54,10 @@ using PreloadedHandle = std::unique_ptr<PreloadedImage, PreloadedImageDeleter>;
 using ExportHandle = std::unique_ptr<ExportedImage, ExportedImageDeleter>;
 
 // device selection is local to the calling thread, and by that allocations RETAIN their owning device
-bool initializeEnvironment(const int deviceIndex = 0);
+// OpenCL starts faster without video support
+bool initializeEnvironment(const int deviceIndex = 0, const bool video = true);
+// starts the device and builds its kernels before the first image or video
+void warmUpDevice(int deviceIndex, int p) noexcept;
 void updateSessionParams(ImageSession* session, const int p, const float psnr);
 bool isOpenCLBackend();
 std::string getBackendName();
@@ -113,26 +116,34 @@ class ImagePrefetcher {
 struct SaveResult {
     size_t id;
     std::string error;
+    double seconds = 0.0;
 };
 
 // background save queue on up to maxSaves threads, 0 uses CPU core count
 class ImageSaver {
   public:
+    // limits of the memory that unfinished saves may hold, 0 is unlimited
+    struct Memory {
+        size_t device = 0;
+        size_t host = 0;
+    };
     explicit ImageSaver(size_t maxSaves = 0);
-    ImageSaver(size_t maxSaves, size_t maxInFlightBytes);
+    ImageSaver(size_t maxSaves, Memory limits);
     // wait for in-flight saves
     ~ImageSaver();
     ImageSaver(const ImageSaver&) = delete;
     ImageSaver& operator=(const ImageSaver&) = delete;
     void save(ImageSession* session, const std::string& outPath, size_t id);
     void saveExact(ImageSession* session, const std::string& outPath, size_t id);
+    void saveNewFile(ImageSession* session, const std::string& outPath, size_t id);
     // finished saves since last call in completion order
     std::vector<SaveResult> takeFinished();
     // wait for all saves and return finished results
     std::vector<SaveResult> finish();
 
   private:
-    void saveImpl(ImageSession* session, const std::string& outPath, size_t id, bool exactPath);
+    enum class Target { Suffixed, Exact, NewFile };
+    void saveImpl(ImageSession* session, const std::string& outPath, size_t id, Target target);
     struct Slot {
         ExportHandle buffer;
         std::future<void> task;
@@ -143,8 +154,8 @@ class ImageSaver {
     std::exception_ptr saveError;
     std::mutex mutex;
     std::condition_variable slotFreed;
-    size_t inFlightBytes = 0;
-    size_t maxInFlightBytes = 0;
+    Memory limits;
+    Memory used;
 };
 ExportHandle createReusableExportBuffer();
 // on Eigen transfers output to export buffer, call embedImage again before session reuse

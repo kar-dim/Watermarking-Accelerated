@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <limits>
@@ -18,12 +19,17 @@ inline size_t checkedProduct(const size_t a, const size_t b) {
     return a * b;
 }
 
-// memory pools round allocations up to a representable power of two
-inline size_t checkedPowerOfTwo(const size_t bytes) {
+// memory pools use 2 sizes per power of two, with more sizes mixed image batches reuse fewer buffers
+constexpr size_t pooledSize(const size_t bytes) {
+    const size_t step = std::max<size_t>(std::bit_floor(bytes) / 2, 256);
+    return (std::max<size_t>(bytes, 1) + step - 1) / step * step;
+}
+
+inline size_t checkedPooledSize(const size_t bytes) {
     constexpr size_t largest = size_t{1} << (std::numeric_limits<size_t>::digits - 1);
     if (bytes > largest)
         throw std::length_error("Buffer alignment exceeds the supported range");
-    return std::bit_ceil(bytes);
+    return pooledSize(bytes);
 }
 
 // kernels use signed int indices and add padding/alignment to their launch sizes

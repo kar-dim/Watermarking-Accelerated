@@ -65,112 +65,54 @@ void storeLuma(const __m128i r, const __m128i g, const __m128i b, float* destina
     }
 }
 
-void transposeBlockStripe(const uint8_t* source, uint8_t* destination, const int height, const int width, const int blockRows, const int col) {
-    int row = 0;
-    for (; row < blockRows; row += kBlock) {
-        __m128i m[kBlock];
-        loadTransposedBlock(source + (static_cast<size_t>(row) * width) + col, width, m);
-        for (int j = 0; j < kBlock; j++)
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(destination + (static_cast<size_t>(col + j) * height) + row), m[Simd::kTransposeRegister[j]]);
-    }
-    for (; row < height; row++)
-        for (int j = 0; j < kBlock; j++)
-            destination[(static_cast<size_t>(col + j) * height) + row] = source[(static_cast<size_t>(row) * width) + col + j];
-}
-
-void transposeTailColumns(const uint8_t* source, uint8_t* destination, const int height, const int width, const int blockCols) {
-    for (int col = blockCols; col < width; col++)
-        for (int row = 0; row < height; row++)
-            destination[(static_cast<size_t>(col) * height) + row] = source[(static_cast<size_t>(row) * width) + col];
-}
-
-// row-major byte plane (height x width) -> its transpose (width x height, row-major) is the col-major plane of a row-major image and back
-void transposePlane(const uint8_t* source, uint8_t* destination, const int height, const int width, const bool parallel) {
-    const int blockRows = height - (height % kBlock);
-    const int blockCols = width - (width % kBlock);
-    const bool useParallel = parallel && (static_cast<size_t>(height) * width >= kOmpPixelThreshold);
-    // each thread writes whole destination rows (16 source columns)
-#pragma omp parallel for if (useParallel) schedule(static)
-    for (int col = 0; col < blockCols; col += kBlock)
-        transposeBlockStripe(source, destination, height, width, blockRows, col);
-    transposeTailColumns(source, destination, height, width, blockCols);
-}
-} // namespace
-
-namespace eigen_utils {
-// column-major 8-bit RGB (+ optional alpha) -> row-major planar CImg
-Gray8BufferIO eigenRgbToCimg(const EigenArrayU8RGB& arrayRgb, const std::vector<uint8_t>& alphaChannel, const bool parallel) {
-    const auto rows = arrayRgb[0].rows();
-    const auto cols = arrayRgb[0].cols();
-    const int height = static_cast<int>(cols);
-    const int width = static_cast<int>(rows);
-    const int blockRows = height - (height % kBlock);
-    const int blockCols = width - (width % kBlock);
-    const int colBlocks = blockCols / kBlock;
-    const int channels = alphaChannel.empty() ? 3 : 4;
-    Gray8BufferIO output(static_cast<unsigned int>(cols), static_cast<unsigned int>(rows), 1, channels);
-    const size_t planeSize = static_cast<size_t>(rows) * cols;
-    const bool useParallel = parallel && (planeSize >= kOmpPixelThreshold);
-#pragma omp parallel for if (useParallel) schedule(static)
-    for (int task = 0; task < 3 * colBlocks; task++) {
-        const int channel = task / colBlocks;
-        const int col = (task % colBlocks) * kBlock;
-        transposeBlockStripe(arrayRgb[channel].data(), output.data() + (channel * planeSize), height, width, blockRows, col);
-    }
-    for (int channel = 0; channel < 3; channel++)
-        transposeTailColumns(arrayRgb[channel].data(), output.data() + (channel * planeSize), height, width, blockCols);
-    if (channels == 4) {
-        if (alphaChannel.size() != planeSize)
-            throw std::logic_error("Invalid alpha plane size");
-        std::memcpy(output.data() + (3 * planeSize), alphaChannel.data(), planeSize);
-    }
-    return output;
-}
-
-Gray8BufferIO eigenGrayToCimg(const Gray8Buffer& arrayGray, const bool parallel) {
-    const auto rows = arrayGray.rows();
-    const auto cols = arrayGray.cols();
-    Gray8BufferIO output(static_cast<unsigned int>(cols), static_cast<unsigned int>(rows));
-    transposePlane(arrayGray.data(), output.data(), static_cast<int>(cols), static_cast<int>(rows), parallel);
-    return output;
-}
-
-// row-major planar 8-bit RGB (CImg) -> column-major 8-bit RGB + float luma, fused with EXIF orientation 1..8
-std::pair<EigenArrayU8RGB, ArrayXXf> cimgToEigenRgbAndGray(const Gray8BufferIO& rgbImage, const bool parallel, const int orientation) {
-    const int srcW = rgbImage.width();
-    const int srcH = rgbImage.height();
-    const int orient = (orientation >= 1 && orientation <= 8) ? orientation : 1;
+// rows firstRow..firstRow + stripRows of a row-major planar 8-bit RGB image -> column-major 8-bit RGB + float luma, ALSOfused with EXIF orientation 1..8
+template <bool KeepRgb>
+void convertRgb(const Gray8BufferIO& strip, const int firstRow, const int stripRows, const int srcH, EigenArrayU8RGB* rgb, ArrayXXf& gray, const int orient, const bool parallel) {
+    const int srcW = strip.width();
     const bool swapAxes = orient >= 5;
     const int rows = swapAxes ? srcW : srcH;
     const int cols = swapAxes ? srcH : srcW;
-    const size_t planeSize = static_cast<size_t>(srcW) * srcH;
-    const uint8_t* red = rgbImage.data();
-    const uint8_t* green = red + planeSize;
-    const uint8_t* blue = green + planeSize;
-    EigenArrayU8RGB output = makeEigenRGBu8(rows, cols);
-    ArrayXXf gray(rows, cols);
-    uint8_t* outputRed = output[0].data();
-    uint8_t* outputGreen = output[1].data();
-    uint8_t* outputBlue = output[2].data();
+    const int endRow = firstRow + stripRows;
+    const uint8_t* red = strip.data(0, 0, 0, 0);
+    const uint8_t* green = strip.data(0, 0, 0, 1);
+    const uint8_t* blue = strip.data(0, 0, 0, 2);
+    uint8_t* outputRed = nullptr;
+    uint8_t* outputGreen = nullptr;
+    uint8_t* outputBlue = nullptr;
+    if constexpr (KeepRgb) {
+        outputRed = (*rgb)[0].data();
+        outputGreen = (*rgb)[1].data();
+        outputBlue = (*rgb)[2].data();
+    }
     float* outputGray = gray.data();
     const auto copyPixel = [&](const size_t inputIndex, const size_t outputIndex) {
         const uint8_t r = red[inputIndex];
         const uint8_t g = green[inputIndex];
         const uint8_t b = blue[inputIndex];
-        outputRed[outputIndex] = r;
-        outputGreen[outputIndex] = g;
-        outputBlue[outputIndex] = b;
+        if constexpr (KeepRgb) {
+            outputRed[outputIndex] = r;
+            outputGreen[outputIndex] = g;
+            outputBlue[outputIndex] = b;
+        }
         outputGray[outputIndex] = luma(r, g, b);
     };
-    const bool useParallel = parallel && (planeSize >= kOmpPixelThreshold);
+    const auto storeBlock = [&](const __m128i r, const __m128i g, const __m128i b, const size_t offset) {
+        if constexpr (KeepRgb) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(outputRed + offset), r);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(outputGreen + offset), g);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(outputBlue + offset), b);
+        }
+        storeLuma(r, g, b, outputGray + offset);
+    };
+    const bool useParallel = parallel && (static_cast<size_t>(srcW) * stripRows >= kOmpPixelThreshold);
     const int blockSrcW = srcW - (srcW % kBlock);
     if (swapAxes) {
         const bool flipRow = (orient == 6 || orient == 7);
         const bool flipCol = (orient == 7 || orient == 8);
 #pragma omp parallel for if (useParallel) schedule(static)
-        for (int dstCol = 0; dstCol < cols; dstCol++) {
-            const int sy = flipRow ? (srcH - 1 - dstCol) : dstCol;
-            const size_t rowBase = static_cast<size_t>(sy) * srcW;
+        for (int sy = firstRow; sy < endRow; sy++) {
+            const int dstCol = flipRow ? (srcH - 1 - sy) : sy;
+            const size_t rowBase = static_cast<size_t>(sy - firstRow) * srcW;
             const size_t colBase = static_cast<size_t>(dstCol) * rows;
             int sx = 0;
             for (; sx < blockSrcW; sx += kBlock) {
@@ -183,27 +125,23 @@ std::pair<EigenArrayU8RGB, ArrayXXf> cimgToEigenRgbAndGray(const Gray8BufferIO& 
                     b = reverseBytes16(b);
                 }
                 const int dstRow = flipCol ? (rows - sx - kBlock) : sx;
-                const size_t outOff = colBase + dstRow;
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(outputRed + outOff), r);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(outputGreen + outOff), g);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(outputBlue + outOff), b);
-                storeLuma(r, g, b, outputGray + outOff);
+                storeBlock(r, g, b, colBase + dstRow);
             }
             for (; sx < srcW; sx++) {
                 const int dstRow = flipCol ? (rows - 1 - sx) : sx;
                 copyPixel(rowBase + sx, colBase + dstRow);
             }
         }
-        return {std::move(output), std::move(gray)};
+        return;
     }
-    const int blockSrcH = srcH - (srcH % kBlock);
+    const int blockEnd = endRow - (stripRows % kBlock);
     const bool mirrorX = (orient == 2 || orient == 3);
     const bool mirrorY = (orient == 3 || orient == 4);
 #pragma omp parallel for if (useParallel) schedule(static)
     for (int sx0 = 0; sx0 < blockSrcW; sx0 += kBlock) {
-        int sy = 0;
-        for (; sy < blockSrcH; sy += kBlock) {
-            const size_t inputOffset = (static_cast<size_t>(sy) * srcW) + sx0;
+        int sy = firstRow;
+        for (; sy < blockEnd; sy += kBlock) {
+            const size_t inputOffset = (static_cast<size_t>(sy - firstRow) * srcW) + sx0;
             __m128i r[kBlock];
             __m128i g[kBlock];
             __m128i b[kBlock];
@@ -215,31 +153,64 @@ std::pair<EigenArrayU8RGB, ArrayXXf> cimgToEigenRgbAndGray(const Gray8BufferIO& 
                 const int dstCol = mirrorX ? (cols - 1 - (sx0 + j)) : (sx0 + j);
                 const size_t outputOffset = (static_cast<size_t>(dstCol) * rows) + dstRow;
                 const int k = Simd::kTransposeRegister[j];
-                const __m128i vr = mirrorY ? reverseBytes16(r[k]) : r[k];
-                const __m128i vg = mirrorY ? reverseBytes16(g[k]) : g[k];
-                const __m128i vb = mirrorY ? reverseBytes16(b[k]) : b[k];
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(outputRed + outputOffset), vr);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(outputGreen + outputOffset), vg);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(outputBlue + outputOffset), vb);
-                storeLuma(vr, vg, vb, outputGray + outputOffset);
+                if (mirrorY)
+                    storeBlock(reverseBytes16(r[k]), reverseBytes16(g[k]), reverseBytes16(b[k]), outputOffset);
+                else
+                    storeBlock(r[k], g[k], b[k], outputOffset);
             }
         }
-        for (; sy < srcH; sy++) {
+        for (; sy < endRow; sy++) {
             const int dstRow = mirrorY ? (rows - 1 - sy) : sy;
             for (int j = 0; j < kBlock; j++) {
                 const int dstCol = mirrorX ? (cols - 1 - (sx0 + j)) : (sx0 + j);
-                copyPixel((static_cast<size_t>(sy) * srcW) + sx0 + j, (static_cast<size_t>(dstCol) * rows) + dstRow);
+                copyPixel((static_cast<size_t>(sy - firstRow) * srcW) + sx0 + j, (static_cast<size_t>(dstCol) * rows) + dstRow);
             }
         }
     }
     for (int sx = blockSrcW; sx < srcW; sx++) {
         const int dstCol = mirrorX ? (cols - 1 - sx) : sx;
-        for (int sy = 0; sy < srcH; sy++) {
+        for (int sy = firstRow; sy < endRow; sy++) {
             const int dstRow = mirrorY ? (rows - 1 - sy) : sy;
-            copyPixel((static_cast<size_t>(sy) * srcW) + sx, (static_cast<size_t>(dstCol) * rows) + dstRow);
+            copyPixel((static_cast<size_t>(sy - firstRow) * srcW) + sx, (static_cast<size_t>(dstCol) * rows) + dstRow);
         }
     }
-    return {std::move(output), std::move(gray)};
+}
+
+} // namespace
+
+namespace eigen_utils {
+void eigenToRows(const Gray8Buffer& plane, const int firstRow, const int rowCount, uint8_t* destination) {
+    const int height = static_cast<int>(plane.rows());
+    const int width = static_cast<int>(plane.cols());
+    const int blockRows = rowCount - (rowCount % kBlock);
+    const int blockCols = width - (width % kBlock);
+    const uint8_t* source = plane.data() + firstRow;
+    for (int col = 0; col < blockCols; col += kBlock) {
+        const uint8_t* columns = source + (static_cast<size_t>(col) * height);
+        for (int row = 0; row < blockRows; row += kBlock) {
+            __m128i m[kBlock];
+            loadTransposedBlock(columns + row, height, m);
+            for (int j = 0; j < kBlock; j++)
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(destination + (static_cast<size_t>(row + j) * width) + col), m[Simd::kTransposeRegister[j]]);
+        }
+    }
+    for (int col = 0; col < width; col++)
+        for (int row = col < blockCols ? blockRows : 0; row < rowCount; row++)
+            destination[(static_cast<size_t>(row) * width) + col] = source[(static_cast<size_t>(col) * height) + row];
+}
+
+void rgbStripToEigen(const Gray8BufferIO& strip, const int firstRow, const int stripRows, const int imageRows, EigenArrayU8RGB* rgb, ArrayXXf& gray, const int orientation, const bool parallel) {
+    const int orient = (orientation >= 1 && orientation <= 8) ? orientation : 1;
+    const int rows = orient >= 5 ? strip.width() : imageRows;
+    const int cols = orient >= 5 ? imageRows : strip.width();
+    gray.resize(rows, cols);
+    if (!rgb) {
+        convertRgb<false>(strip, firstRow, stripRows, imageRows, rgb, gray, orient, parallel);
+        return;
+    }
+    for (auto& plane : *rgb)
+        plane.resize(rows, cols);
+    convertRgb<true>(strip, firstRow, stripRows, imageRows, rgb, gray, orient, parallel);
 }
 
 void pitchedRowMajorU8ToColMajorFloat(const uint8_t* source, const int rows, const int cols, const int srcPitch, float* destination, const bool parallel) {
@@ -404,4 +375,8 @@ void setThreadsToPhysicalCores() {
     omp_set_num_threads(count);
     Eigen::setNbThreads(count);
 }
+
+// applies only to parallel regions of the calling thread
+ShortThreadWait::ShortThreadWait() : previousMs(kmp_get_blocktime()) { kmp_set_blocktime(1); }
+ShortThreadWait::~ShortThreadWait() { kmp_set_blocktime(previousMs); }
 } // namespace eigen_utils

@@ -230,6 +230,16 @@ cl::Program buildKernels(const int p) {
     throw std::runtime_error("Failed to build OpenCL kernels. Check the error messages above for details.");
 }
 
+void prepareWatermarkKernels(const int p) {
+    switch (p) {
+    case 3: OpenCLKernelCache<3>::getProgram(); break;
+    case 5: OpenCLKernelCache<5>::getProgram(); break;
+    case 7: OpenCLKernelCache<7>::getProgram(); break;
+    case 9: OpenCLKernelCache<9>::getProgram(); break;
+    default: throw std::invalid_argument("Unsupported value for p. Allowed p values: 3, 5, 7, 9");
+    }
+}
+
 int workGroupSize(const cl::Program& program) {
     const cl::Kernel kernel(program, "me_shift_sums");
     return static_cast<int>(kernel.getWorkGroupInfo<CL_KERNEL_COMPILE_WORK_GROUP_SIZE>(program.getInfo<CL_PROGRAM_DEVICES>().at(0))[0]);

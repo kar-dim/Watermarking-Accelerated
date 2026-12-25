@@ -6,7 +6,9 @@
 #include "ImageFileBuffer.hpp"
 #include "ImagePixels.hpp"
 #include "ImagePixelsInternal.hpp"
+#include "include/Utf8Path.hpp"
 #include "include/WatermarkCore.hpp"
+#include "OutputFile.hpp"
 #include "utils.hpp"
 #include "video_utils.hpp"
 #include "VideoProcessingContext.hpp"
@@ -15,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -73,6 +76,14 @@ struct ImageSession {
     bool currentIsRGB = false;
     ImageFileBuffer imgBuffer;
     std::unique_ptr<WatermarkBase> watermarkObj;
+#if defined(_USE_EIGEN_)
+    // engine of the previous image size, batches often alternate between landscape and portrait
+    struct {
+        int rows = 0;
+        int cols = 0;
+        std::unique_ptr<WatermarkBase> engine;
+    } previous;
+#endif
     ImageOutputBuffer watermarkBuffer;
     ImageBuffer detectGrayBuffer;
     bool outputReady = false;
@@ -108,7 +119,7 @@ void exportForSave(ImageSession* s, ExportedImage* p) {
 #if defined(_USE_GPU_)
     p->finalPixels = s->watermarkBuffer.clone();
 #else
-    if (!p->finalPixels.matches(s->currentRows, s->currentCols, s->currentIsRGB))
+    if (!p->finalPixels.reshape(s->currentRows, s->currentCols, s->currentIsRGB))
         p->finalPixels = s->currentIsRGB ? ImageOutputBuffer(eigen_utils::makeEigenRGBu8(s->currentRows, s->currentCols)) : ImageOutputBuffer(Gray8Buffer(s->currentRows, s->currentCols));
     std::swap(p->finalPixels, s->watermarkBuffer);
     s->outputReady = false;
@@ -394,7 +405,7 @@ void copySessionPreview(const ImageSession* session, uint8_t* destination, const
 #endif
 }
 
-bool initializeEnvironment(const int deviceIndex) {
+bool initializeEnvironment(const int deviceIndex, [[maybe_unused]] const bool video) {
     bool deviceSetSuccess = true;
 #if defined(_USE_OPENCL_)
     const auto devices = OclQueueManager::enumerateDevices();
@@ -403,7 +414,7 @@ bool initializeEnvironment(const int deviceIndex) {
         std::cout << "NOTE: Invalid OpenCL device index, using default 0\n";
         deviceSetSuccess = false;
     }
-    OclQueueManager::initialize(selectedDevice);
+    OclQueueManager::initialize(selectedDevice, nullptr, video);
     const auto& dev = OclQueueManager::getInstance().getDevice();
     std::cout << "OpenCL Device [" << OclQueueManager::getInstance().getDeviceIndex() << "]: " << dev.getInfo<CL_DEVICE_NAME>() << "\n\n";
 #elif defined(_USE_CUDA_)
@@ -428,6 +439,25 @@ bool initializeEnvironment(const int deviceIndex) {
     std::cout << info("Using " + std::to_string(omp_get_max_threads()) + " parallel threads for Watermark calculations.\n");
 #endif
     return deviceSetSuccess;
+}
+
+void warmUpDevice([[maybe_unused]] const int deviceIndex, [[maybe_unused]] const int p) noexcept {
+    try {
+#if defined(_USE_OPENCL_)
+        OclQueueManager::initialize(deviceIndex);
+        cl_utils::prepareWatermarkKernels(p);
+        cl_utils::UtilityKernelCache::getProgram();
+        cl_utils::GenerationKernelCache::getProgram();
+#elif defined(_USE_CUDA_)
+        CUDA_CHECK(cudaSetDevice(deviceIndex));
+        CudaStreamManager::getInstance().getComputeStream();
+#endif
+    } catch (...) {
+#if defined(_USE_CUDA_)
+        // kernel launches check the last error of the thread
+        cudaGetLastError();
+#endif
+    }
 }
 
 DeviceMemoryCleanup::DeviceMemoryCleanup([[maybe_unused]] int index) noexcept {
@@ -563,6 +593,9 @@ void updateSessionParams(ImageSession* s, const int p, const float psnr) {
         s->outputReady = false;
     } else if (s->watermarkObj)
         s->watermarkObj->updatePsnr(psnr);
+#if defined(_USE_EIGEN_)
+    s->previous = {};
+#endif
     s->p = p;
     s->psnr = psnr;
     s->detectGrayBuffer = ImageBuffer();
@@ -580,17 +613,18 @@ ImageHandle createImageSession(const string& watermarkPassword, const int p, con
 }
 
 namespace detail {
-PreloadedHandle preloadImageInternal(const string& imagePath, const int deviceIndex, const bool captureOriginal, const bool parallel) {
+PreloadedHandle preloadImageInternal(const string& imagePath, const int deviceIndex, const bool captureOriginal, const bool parallel, const bool lumaOnly = false, PreloadedHandle p = {}) {
 #if defined(_USE_CUDA_)
     // each prefetch thread must activate owning session GPU
     if (deviceIndex >= 0)
         CUDA_CHECK(cudaSetDevice(deviceIndex));
 #elif defined(_USE_OPENCL_)
     if (deviceIndex >= 0)
-        OclQueueManager::initialize(deviceIndex);
+        OclQueueManager::initialize(deviceIndex, nullptr, false);
 #endif
-    PreloadedHandle p(new PreloadedImage());
-    p->buffer = InternalUtils::loadImage(imagePath, captureOriginal, parallel);
+    if (!p)
+        p.reset(new PreloadedImage());
+    p->buffer = InternalUtils::loadImage(imagePath, captureOriginal, parallel, lumaOnly, std::move(p->buffer));
     return p;
 }
 } // namespace detail
@@ -612,9 +646,9 @@ PreloadedHandle ImagePrefetcher::next() {
     return image.get();
 }
 
-ImageSaver::ImageSaver(const size_t maxSaves) : ImageSaver(maxSaves, 0) {}
+ImageSaver::ImageSaver(const size_t maxSaves) : ImageSaver(maxSaves, Memory{}) {}
 
-ImageSaver::ImageSaver(const size_t maxSaves, const size_t maxInFlightBytes) : maxInFlightBytes(maxInFlightBytes) {
+ImageSaver::ImageSaver(const size_t maxSaves, const Memory limits) : limits(limits) {
     const size_t count = maxSaves > 0 ? maxSaves : std::max(std::thread::hardware_concurrency(), 1u);
     saveSlots.resize(count);
     for (size_t i = 0; i < count; i++) {
@@ -630,20 +664,31 @@ ImageSaver::~ImageSaver() {
             slot.task.wait();
 }
 
-void ImageSaver::save(ImageSession* session, const string& outPath, const size_t id) { saveImpl(session, outPath, id, false); }
+void ImageSaver::save(ImageSession* session, const string& outPath, const size_t id) { saveImpl(session, outPath, id, Target::Suffixed); }
 
-void ImageSaver::saveExact(ImageSession* session, const string& outPath, const size_t id) { saveImpl(session, outPath, id, true); }
+void ImageSaver::saveExact(ImageSession* session, const string& outPath, const size_t id) { saveImpl(session, outPath, id, Target::Exact); }
 
-void ImageSaver::saveImpl(ImageSession* session, const string& outPath, const size_t id, const bool exactPath) {
+void ImageSaver::saveNewFile(ImageSession* session, const string& outPath, const size_t id) { saveImpl(session, outPath, id, Target::NewFile); }
+
+void ImageSaver::saveImpl(ImageSession* session, const string& outPath, const size_t id, const Target target) {
     checkOutput(session);
     const size_t pixels = InternalUtils::checkedProduct(static_cast<size_t>(session->currentRows), static_cast<size_t>(session->currentCols));
-    const size_t bytes = InternalUtils::checkedProduct(pixels, session->currentIsRGB ? 9u : 3u) + session->imgBuffer.alphaChannel.size();
+    const size_t planeBytes = InternalUtils::checkedProduct(pixels, session->currentIsRGB ? 3u : 1u);
+#if defined(_USE_GPU_)
+    // the exported planes and their row-major copy
+    const size_t deviceBytes = 2 * planeBytes;
+#else
+    const size_t deviceBytes = 0;
+#endif
+    const Memory bytes{deviceBytes, planeBytes + session->imgBuffer.alphaChannel.size()};
+    // one oversized image can proceed alone
+    const auto fits = [](const size_t inUse, const size_t wanted, const size_t limit) { return !limit || !inUse || (wanted <= limit && inUse <= limit - wanted); };
     std::unique_lock lock(mutex);
-    // one oversized image can proceed alone, otherwise include export, conversion and host pixels in the budget
-    slotFreed.wait(lock, [&] { return !freeSlots.empty() && (!maxInFlightBytes || !inFlightBytes || (bytes <= maxInFlightBytes && inFlightBytes <= maxInFlightBytes - bytes)); });
+    slotFreed.wait(lock, [&] { return !freeSlots.empty() && fits(used.device, bytes.device, limits.device) && fits(used.host, bytes.host, limits.host); });
     const size_t index = freeSlots.back();
     freeSlots.pop_back();
-    inFlightBytes += bytes;
+    used.device += bytes.device;
+    used.host += bytes.host;
     lock.unlock();
     Slot& slot = saveSlots[index];
     try {
@@ -654,20 +699,34 @@ void ImageSaver::saveImpl(ImageSession* session, const string& outPath, const si
         // assign under mutex so worker cannot recycle index before future is stored
         {
             std::lock_guard assignLock(mutex);
-            slot.task = std::async(std::launch::async, [this, index, id, outPath, exactPath, bytes] {
+            slot.task = std::async(std::launch::async, [this, index, id, outPath, target, bytes, heldDeviceBytes = bytes.device]() mutable {
+                auto& output = *saveSlots[index].buffer;
                 std::exception_ptr failure;
-                try {
-                    if (exactPath) {
-                        const auto& output = *saveSlots[index].buffer;
-                        checkWatermarked(output.mark);
-                        InternalUtils::saveImage(outPath, "", output.finalPixels, output.alpha, false);
-                    } else {
-                        flushToDiskAsync(saveSlots[index].buffer.get(), outPath);
+                const auto started = std::chrono::steady_clock::now();
+                // the next export can use the device memory while this image is encoded
+                const auto releaseDevice = [&] {
+                    output.finalPixels = {};
+                    {
+                        std::lock_guard deviceLock(mutex);
+                        used.device -= std::exchange(heldDeviceBytes, 0);
                     }
+                    slotFreed.notify_all();
+                };
+                try {
+                    checkWatermarked(output.mark);
+                    if (target == Target::NewFile) {
+                        std::filesystem::create_directories(std::filesystem::absolute(pathFromUtf8(outPath)).parent_path());
+                        OutputFile file;
+                        file.prepare(outPath, true);
+                        InternalUtils::saveImage(file.path(), "", output.finalPixels, output.alpha, releaseDevice);
+                        file.commit(false);
+                    } else
+                        InternalUtils::saveImage(outPath, target == Target::Suffixed ? kWatermarkedSuffix : "", output.finalPixels, output.alpha, releaseDevice);
                 } catch (...) { failure = std::current_exception(); }
+#if defined(_USE_GPU_)
                 // idle slots must not retain GPU buffers outside the active save budget
-                if (maxInFlightBytes)
-                    *saveSlots[index].buffer = {};
+                output = {};
+#endif
                 {
                     std::lock_guard finishedLock(mutex);
                     try {
@@ -679,21 +738,22 @@ void ImageSaver::saveImpl(ImageSession* session, const string& outPath, const si
                                 error = "Unknown save error";
                             }
                         }
-                        finished.push_back(SaveResult{id, error});
+                        finished.push_back(SaveResult{id, error, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()});
                     } catch (...) { saveError = std::current_exception(); }
                     freeSlots.push_back(index);
-                    inFlightBytes -= bytes;
+                    used.device -= heldDeviceBytes;
+                    used.host -= bytes.host;
                 }
                 slotFreed.notify_all();
             });
         }
     } catch (...) {
-        if (maxInFlightBytes)
-            *slot.buffer = {};
+        *slot.buffer = {};
         {
             std::lock_guard freeLock(mutex);
             freeSlots.push_back(index);
-            inFlightBytes -= bytes;
+            used.device -= bytes.device;
+            used.host -= bytes.host;
         }
         slotFreed.notify_all();
         throw;
@@ -727,7 +787,8 @@ OriginalPixelData takeOriginalPixelData(ImageSession* s) {
     return {std::move(s->imgBuffer.originalPreview), static_cast<int>(s->imgBuffer.cols), static_cast<int>(s->imgBuffer.rows), s->imgBuffer.previewChannels};
 }
 
-void bindPreloadedImage(ImageSession* s, PreloadedHandle preloadedData) {
+namespace detail {
+void exchangePreloadedImage(ImageSession* s, const PreloadedHandle& preloadedData, [[maybe_unused]] const bool keepEngine) {
     if (!preloadedData)
         throw std::invalid_argument("No preloaded image supplied");
 #if defined(_USE_OPENCL_)
@@ -747,17 +808,29 @@ void bindPreloadedImage(ImageSession* s, PreloadedHandle preloadedData) {
     const bool rebuildEngine = !s->watermarkObj || s->currentRows != rows || s->currentCols != cols || deviceChanged;
     std::unique_ptr<WatermarkBase> engine;
     // watermark engine depends only on dimensions and device, RGB<->gray swap reuses it
-    if (rebuildEngine)
-        engine = createWatermarkObject(rows, cols, s->watermarkPassword, s->p, s->psnr);
+    if (rebuildEngine) {
+#if defined(_USE_EIGEN_)
+        if (s->previous.engine && s->previous.rows == rows && s->previous.cols == cols)
+            engine = std::move(s->previous.engine);
+        s->previous = {};
+        if (!engine)
+#endif
+            engine = createWatermarkObject(rows, cols, s->watermarkPassword, s->p, s->psnr);
+    }
 #if defined(_USE_EIGEN_)
     ImageOutputBuffer output;
-    const bool replaceOutput = rebuildEngine || s->currentIsRGB != isRGB;
+    const bool replaceOutput = !s->watermarkBuffer.reshape(rows, cols, isRGB);
     if (replaceOutput)
         output = isRGB ? ImageOutputBuffer(eigen_utils::makeEigenRGBu8(rows, cols)) : ImageOutputBuffer(Gray8Buffer(rows, cols));
 #endif
     // commit only after every allocation succeeds because failed loads KEEP the old session usable
-    if (rebuildEngine)
+    if (rebuildEngine) {
+#if defined(_USE_EIGEN_)
+        if (keepEngine && s->watermarkObj)
+            s->previous = {s->currentRows, s->currentCols, std::move(s->watermarkObj)};
+#endif
         s->watermarkObj = std::move(engine);
+    }
 #if defined(_USE_EIGEN_)
     if (replaceOutput)
         s->watermarkBuffer = std::move(output);
@@ -768,11 +841,14 @@ void bindPreloadedImage(ImageSession* s, PreloadedHandle preloadedData) {
     s->currentRows = rows;
     s->currentCols = cols;
     s->currentIsRGB = isRGB;
-    s->imgBuffer = std::move(preloadedData->buffer);
+    std::swap(s->imgBuffer, preloadedData->buffer);
     s->detectGrayBuffer = ImageBuffer();
     s->outputReady = false;
     s->detectionReady = false;
 }
+} // namespace detail
+
+void bindPreloadedImage(ImageSession* s, PreloadedHandle preloadedData) { detail::exchangePreloadedImage(s, preloadedData, false); }
 
 void loadImage(ImageSession* session, const string& imagePath, const bool captureOriginal) { bindPreloadedImage(session, preloadImageFromDisk(imagePath, -1, captureOriginal)); }
 
@@ -840,7 +916,7 @@ void saveImage(const ImageSession* s, const string& outPath) {
 
 void flushToDiskAsync(ExportedImage* handle, const string& outPath) {
     checkWatermarked(handle->mark);
-    InternalUtils::saveImage(outPath, kWatermarkedSuffix, handle->finalPixels, handle->alpha, false);
+    InternalUtils::saveImage(outPath, kWatermarkedSuffix, handle->finalPixels, handle->alpha);
 }
 
 void saveImageExact(const ImageSession* s, const string& outPath) {
@@ -960,6 +1036,8 @@ int embedVideo(VideoSession* s, const bool replaceExistingOutput) {
         const OclQueueManager::Binding binding(s->openclDevice);
 #elif defined(_USE_CUDA_)
         CUDA_CHECK(cudaSetDevice(s->deviceIndex));
+#else
+        const eigen_utils::ShortThreadWait shortWait;
 #endif
         checkCancelled(s);
         video_utils::initOutputEncoder(s);
@@ -992,6 +1070,8 @@ int detectVideo(VideoSession* s) {
         const OclQueueManager::Binding binding(s->openclDevice);
 #elif defined(_USE_CUDA_)
         CUDA_CHECK(cudaSetDevice(s->deviceIndex));
+#else
+        const eigen_utils::ShortThreadWait shortWait;
 #endif
         checkCancelled(s);
         video_utils::checkMediaError(is10bit(s->inputDecoderCtx.get(), s->videoStream, s->decodedFormat) || isHDR(s),
@@ -1041,5 +1121,8 @@ std::vector<std::filesystem::path> getValidImageFiles(const std::filesystem::pat
 } // namespace WatermarkCore
 
 namespace InternalUtils {
-WatermarkCore::PreloadedHandle preloadImageSerial(const std::string& imagePath, const int deviceIndex) { return WatermarkCore::detail::preloadImageInternal(imagePath, deviceIndex, false, false); }
+WatermarkCore::PreloadedHandle preloadImageSerial(const std::string& imagePath, const bool lumaOnly, WatermarkCore::PreloadedHandle reuse) {
+    return WatermarkCore::detail::preloadImageInternal(imagePath, -1, false, false, lumaOnly, std::move(reuse));
+}
+void exchangePreloadedImage(WatermarkCore::ImageSession* session, const WatermarkCore::PreloadedHandle& image) { WatermarkCore::detail::exchangePreloadedImage(session, image, true); }
 } // namespace InternalUtils
