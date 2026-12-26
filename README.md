@@ -69,7 +69,7 @@ CUDA tries NVDEC, OpenCL tries D3D11VA and Intel QSV. If setup or the first-fram
 
 Each video worker has a processing thread and a separate thread for encoding and writing the file. The decode pump feeds FFmpeg, drains ready frames and schedules the watermark work. The encoder can work on earlier frames while the processing loop handles later ones. A multi-GPU batch runs a separate pipeline on each active GPU.
 
-An eight-item queue holds owned video frames and audio or subtitle packets. If it fills, the processing thread waits. OpenCL hardware decoding also holds two frames ahead and starts GPU copies before those frames are used. Detection returns results without starting the encode thread.
+An eight-item queue holds owned video frames and audio or subtitle packets. If it fills, the processing thread waits. OpenCL hardware decoding also holds two frames ahead and starts GPU copies before those frames are used. With OpenCL, the GPU can start the next frame while the encode thread waits for the previous one to be copied back, and up to two detections can be pending. Detection returns results without starting the encode thread.
 
 <p align="center">
   <img src="thesis_data/diagrams/video-architecture.svg" width="100%" alt="Inside each video worker: a processing thread runs the decode pump and watermark work. Owned frames and audio or subtitle packets pass through an eight-item queue to a separate encode and write thread. Each active batch GPU runs its own pipeline. Detection has no encode thread." />

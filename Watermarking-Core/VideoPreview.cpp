@@ -61,7 +61,13 @@ struct VideoPreview {
 };
 
 VideoSession::VideoSession() = default;
-VideoSession::~VideoSession() = default;
+VideoSession::~VideoSession() {
+#if defined(_USE_OPENCL_)
+    // after an error or cancellation the GPU can still use the frames and results of this session
+    if (openclDevice)
+        clFinish(openclDevice->getQueueRaw());
+#endif
+}
 } // namespace WatermarkCore
 
 namespace video_utils {
@@ -455,16 +461,19 @@ void renderPreview(VideoSession* s, const AVFrame* original, const bool encoded,
 }
 } // namespace
 
-void previewVideoFrame(VideoSession* s, const AVFrame* frame, const bool encoded) {
+bool previewDue(const VideoSession* s) {
     if (!s->settings.observer || !s->settings.observer->wantsPreview())
+        return false;
+    return !s->preview || (!s->preview->disabled && std::chrono::steady_clock::now() - s->preview->last >= std::chrono::milliseconds(33));
+}
+
+void previewVideoFrame(VideoSession* s, const AVFrame* frame, const bool encoded) {
+    if (!previewDue(s))
         return;
     if (!s->preview)
         s->preview = std::make_unique<VideoPreview>();
     auto& preview = *s->preview;
-    const auto now = std::chrono::steady_clock::now();
-    if (preview.disabled || now - preview.last < std::chrono::milliseconds(33))
-        return;
-    preview.last = now;
+    preview.last = std::chrono::steady_clock::now();
     try {
         renderPreview(s, frame, encoded, preview);
     } catch (const std::exception& error) {

@@ -13,6 +13,7 @@
 #include "WatermarkBase.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -126,7 +127,17 @@ bool isPixelFormatSupported(const std::span<const AVPixelFormat> formats, const 
 
 // queue decoupling decode and watermark main thread from encode background thread
 struct EncodeQueue {
+#if defined(_USE_OPENCL_)
+    // encoder frame that the GPU still fills, its first planes arrive without row padding
+    struct PendingFrame {
+        AVFramePtr frame;
+        int packedPlanes = 0;
+        cl::Event filled;
+    };
+    using Item = std::variant<AVFramePtr, AVPacketPtr, PendingFrame>;
+#else
     using Item = std::variant<AVFramePtr, AVPacketPtr>;
+#endif
     static constexpr int MAX_DEPTH = 8;
     std::queue<Item> q;
     std::mutex mtx;
@@ -424,9 +435,8 @@ void pushToEncoder(VideoSession* s, EncodeQueue& queue, EncodeQueue::Item item) 
     checkError(!queue.push(std::move(item)), "Encode thread stopped, aborting the decode loop");
 }
 
-void reportDetection(VideoSession* s, const AVFrame* frame, const int index, const float correlation) {
+void reportDetection(const VideoSession* s, const int64_t pts, const int index, const float correlation) {
     if (s->settings.observer) {
-        const int64_t pts = framePts(frame);
         const AVRational timeBase = s->videoStream->time_base;
         const double timestamp = pts != AV_NOPTS_VALUE && timeBase.num > 0 && timeBase.den > 0 ? pts * av_q2d(timeBase) : -1.0;
         s->settings.observer->onDetection({static_cast<std::uint64_t>(index + 1), timestamp, correlation});
@@ -434,6 +444,72 @@ void reportDetection(VideoSession* s, const AVFrame* frame, const int index, con
         cout << "Correlation for frame: " << (index + 1) << ": " << WatermarkCore::formatCorrelationPercent(correlation) << "\n";
     }
 }
+
+#if defined(_USE_GPU_)
+// null when the driver cannot lock more memory
+AVBufferRef* allocatePinnedBuffer(const size_t size) noexcept {
+    try {
+        auto memory = std::make_unique<HostMemory<uint8_t>>(size);
+        AVBufferRef* buffer = av_buffer_create(memory->get(), size, [](void* opaque, uint8_t*) { delete static_cast<HostMemory<uint8_t>*>(opaque); }, memory.get(), 0);
+        if (buffer)
+            memory.release();
+        return buffer;
+    } catch (...) { return nullptr; }
+}
+#endif
+
+#if defined(_USE_CUDA_)
+AVBufferRef* pinnedDecoderBuffer(VideoSession* s, const size_t bytes) {
+    const std::lock_guard lock(s->decoderFramesMutex);
+    if (!s->decoderFrames || s->decoderFrameBytes != bytes) {
+        s->decoderFrames.reset(av_buffer_pool_init2(
+            bytes, s,
+            [](void* session, const size_t size) -> AVBufferRef* {
+                // decoder threads start on the first CUDA device
+                return cudaSetDevice(static_cast<VideoSession*>(session)->deviceIndex) == cudaSuccess ? allocatePinnedBuffer(size) : nullptr;
+            },
+            nullptr));
+        s->decoderFrameBytes = bytes;
+    }
+    return s->decoderFrames ? av_buffer_pool_get(s->decoderFrames.get()) : nullptr;
+}
+
+// the CPU decoder writes into page-locked memory that the GPU reads directly, planes laid out as in avcodec_default_get_buffer2
+int getPinnedDecoderFrame(AVCodecContext* decoder, AVFrame* frame, const int flags) {
+    const auto format = static_cast<AVPixelFormat>(frame->format);
+    const auto* descriptor = av_pix_fmt_desc_get(format);
+    if (!descriptor || (descriptor->flags & (AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_PAL)) || !(decoder->codec->capabilities & AV_CODEC_CAP_DR1))
+        return avcodec_default_get_buffer2(decoder, frame, flags);
+    int width = frame->width, height = frame->height;
+    int alignment[AV_NUM_DATA_POINTERS]{};
+    avcodec_align_dimensions2(decoder, &width, &height, alignment);
+    int pitches[4]{};
+    for (bool aligned = false; !aligned; width += width & ~(width - 1)) {
+        if (const int status = av_image_fill_linesizes(pitches, format, width); status < 0)
+            return status;
+        aligned = true;
+        for (int plane = 0; plane < 4; ++plane)
+            aligned = aligned && pitches[plane] % alignment[plane] == 0;
+    }
+    const ptrdiff_t strides[4]{pitches[0], pitches[1], pitches[2], pitches[3]};
+    size_t sizes[4]{};
+    if (const int status = av_image_fill_plane_sizes(sizes, format, height, strides); status < 0)
+        return status;
+    // decoders read and write a little past the end of a plane
+    const auto paddedSize = [](const size_t size) { return size ? (size + 128 + 63) / 64 * 64 : 0; };
+    frame->buf[0] = pinnedDecoderBuffer(static_cast<VideoSession*>(decoder->opaque), paddedSize(sizes[0]) + paddedSize(sizes[1]) + paddedSize(sizes[2]) + paddedSize(sizes[3]));
+    if (!frame->buf[0])
+        return avcodec_default_get_buffer2(decoder, frame, flags);
+    uint8_t* next = frame->buf[0]->data;
+    for (int plane = 0; plane < 4 && sizes[plane]; ++plane) {
+        frame->data[plane] = next;
+        frame->linesize[plane] = pitches[plane];
+        next += paddedSize(sizes[plane]);
+    }
+    frame->extended_data = frame->data;
+    return 0;
+}
+#endif
 
 AVCodecContextPtr openSoftwareDecoder(const AVCodecParameters* inputCodecParams, AVRational pktTimebase, const int cpuThreads) {
     const AVCodec* inputDecoder = avcodec_find_decoder(inputCodecParams->codec_id);
@@ -1040,12 +1116,26 @@ void unpackPlane(uint8_t* dst, const int width, const int height, const int pitc
             std::memmove(dst + static_cast<size_t>(row) * pitch, dst + static_cast<size_t>(row) * width, width);
 }
 
-// packed plane into pitched host plane, single read then spread rows in place
+// starts reading a packed plane, unpackPlane spreads its rows after the event completes
 // no rectangle reads: Intel's driver CRASHES reading rectangles of D3D11-shared buffers (a CPU copy from the GPU address)
-void readPlane(cl::CommandQueue& queue, const cl::Buffer& source, const size_t offset, const int width, const int height, uint8_t* dst, const int pitch, const bool blocking) {
-    queue.enqueueReadBuffer(source, blocking ? CL_TRUE : CL_FALSE, offset, static_cast<size_t>(width) * height, dst);
-    if (blocking)
-        unpackPlane(dst, width, height, pitch);
+void readPlane(cl::CommandQueue& queue, const cl::Buffer& source, const size_t offset, const int width, const int height, uint8_t* dst, cl::Event* done = nullptr) {
+    queue.enqueueReadBuffer(source, CL_FALSE, offset, static_cast<size_t>(width) * height, dst, nullptr, done);
+}
+
+AVFramePtr finishPendingFrame(const VideoSession* s, EncodeQueue::PendingFrame& pending) {
+    cl_utils::waitFor(pending.filled, "Read back a video frame");
+    const PlanarLayout layout = outputLayout(s);
+    for (int plane = 0; plane < pending.packedPlanes; ++plane)
+        unpackPlane(pending.frame->data[plane], plane == 0 ? layout.width : layout.chromaWidth, plane == 0 ? layout.height : layout.chromaHeight, pending.frame->linesize[plane]);
+    return std::move(pending.frame);
+}
+
+// the encode thread waits for the GPU, except when the preview needs the pixels now
+void pushToEncoder(VideoSession* s, EncodeQueue& queue, EncodeQueue::PendingFrame pending) {
+    if (previewDue(s))
+        pushToEncoder(s, queue, EncodeQueue::Item(finishPendingFrame(s, pending)));
+    else
+        pushToEncoder(s, queue, EncodeQueue::Item(std::move(pending)));
 }
 #endif
 
@@ -1058,17 +1148,7 @@ AVFramePtr encoderFrame(VideoSession* s, const FrameTiming& timing) {
         const int bytes = av_image_get_buffer_size(s->outputFormat, layout.width, layout.height, alignment);
         checkAv(bytes, "Invalid encoder frame size");
 #if defined(_USE_GPU_)
-        s->encoderFramePool.reset(av_buffer_pool_init(bytes, [](const size_t size) -> AVBufferRef* {
-            try {
-                auto* memory = new HostMemory<uint8_t>(size);
-                AVBufferRef* buffer = av_buffer_create(memory->get(), size, [](void* opaque, uint8_t*) { delete static_cast<HostMemory<uint8_t>*>(opaque); }, memory, 0);
-                if (!buffer)
-                    delete memory;
-                return buffer;
-            } catch (...) {
-                return nullptr; // reported as a failed frame allocation
-            }
-        }));
+        s->encoderFramePool.reset(av_buffer_pool_init(bytes, allocatePinnedBuffer));
 #else
         s->encoderFramePool.reset(av_buffer_pool_init(bytes, nullptr));
 #endif
@@ -1103,8 +1183,43 @@ OclArray<T>& reuseScratch(OclArray<T>& buffer, const int rows, const int cols, c
 }
 #endif
 
+#if defined(_USE_CUDA_)
+// the event sleeps, cudaStreamSynchronize would spin on a CPU core that the encoder can use
+void waitForGpu(VideoSession* s, const cudaStream_t stream) {
+    if (!s->frameFinished) {
+        cudaEvent_t event = nullptr;
+        CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventBlockingSync | cudaEventDisableTiming));
+        s->frameFinished.reset(event);
+    }
+    CUDA_CHECK(cudaEventRecord(s->frameFinished.get(), stream));
+    CUDA_CHECK(cudaEventSynchronize(s->frameFinished.get()));
+}
+
+// a row-major Y plane into the pinned encoder frame, the frame is complete afterwards
+void lumaToHost(VideoSession* s, const uint8_t* luma, const int lumaPitch, AVFrame* encFrame) {
+    const auto [height, width] = s->videoDims();
+    const auto stream = CudaStreamManager::getInstance().getComputeStream();
+    CUDA_CHECK(cudaMemcpy2DAsync(encFrame->data[0], encFrame->linesize[0], luma, lumaPitch, width, height, cudaMemcpyDeviceToHost, stream));
+    waitForGpu(s, stream);
+}
+#elif defined(_USE_OPENCL_)
+// keeps the frame alive until the GPU has read it, the caller sets the event
+cl::Event& holdUploadedFrame(VideoSession* s, const AVFrame* frame) {
+    constexpr size_t maxHeld = 2;
+    auto& held = s->uploadedFrames;
+    while (!held.empty() && (held.size() >= maxHeld || cl_utils::isFinished(held.front().read, "Upload a video frame"))) {
+        cl_utils::waitFor(held.front().read, "Upload a video frame");
+        held.pop_front();
+    }
+    AVFramePtr reference(video_utils::checkedAlloc(av_frame_clone(frame)));
+    return held.emplace_back(std::move(reference)).read;
+}
+#endif
+
 // upload CPU uint8 Y plane into GPU or Eigen input buffer
-void loadInputFrame(VideoSession* s, const uint8_t* hostPtr, const int srcPitch) {
+void loadInputFrame(VideoSession* s, const AVFrame* frame) {
+    const uint8_t* hostPtr = frame->data[0];
+    const int srcPitch = frame->linesize[0];
     const auto [height, width] = s->videoDims();
 #if defined(_USE_CUDA_)
     const auto stream = CudaStreamManager::getInstance().getComputeStream();
@@ -1120,16 +1235,20 @@ void loadInputFrame(VideoSession* s, const uint8_t* hostPtr, const int srcPitch)
     auto queue = mgr.getQueueRaw();
     OclArray<uint8_t>& hostGpu = reuseScratch(s->hostYScratch, height, width, queue);
     cl_int uploadStatus;
+    cl_event uploaded = nullptr;
+    cl::Event& read = holdUploadedFrame(s, frame);
     if (srcPitch == width) {
-        uploadStatus = clEnqueueWriteBuffer(queue, hostGpu.data(), CL_TRUE, 0, hostGpu.bytes(), hostPtr, 0, nullptr, nullptr);
+        uploadStatus = clEnqueueWriteBuffer(queue, hostGpu.data(), CL_FALSE, 0, hostGpu.bytes(), hostPtr, 0, nullptr, &uploaded);
     } else {
         // strided upload
         const size_t origin[3] = {0, 0, 0};
         const size_t region[3] = {static_cast<size_t>(width), static_cast<size_t>(height), 1};
-        uploadStatus = clEnqueueWriteBufferRect(queue, hostGpu.data(), CL_TRUE, origin, origin, region, static_cast<size_t>(width), 0, static_cast<size_t>(srcPitch), 0, hostPtr, 0, nullptr, nullptr);
+        uploadStatus =
+            clEnqueueWriteBufferRect(queue, hostGpu.data(), CL_FALSE, origin, origin, region, static_cast<size_t>(width), 0, static_cast<size_t>(srcPitch), 0, hostPtr, 0, nullptr, &uploaded);
     }
     if (uploadStatus != CL_SUCCESS)
         throw cl_utils::DriverError(uploadStatus, "Video frame upload to the OpenCL buffer");
+    read = cl::Event(uploaded);
     cl_utils::launchPitchedToFloat(hostGpu.clBuffer(), lumaBuffer(s).clBuffer(), width, height, width, mgr.getQueue());
 #else
     // row-major 8-bit Y plane (row pitch srcPitch) -> column-major float luma in session buffer, transposed
@@ -1139,25 +1258,19 @@ void loadInputFrame(VideoSession* s, const uint8_t* hostPtr, const int srcPitch)
 #endif
 }
 
+#if !defined(_USE_OPENCL_)
 // watermark the frame and fill the Y plane of the encoder frame, the embedding writes the row-major Y plane directly (no transposition pass)
 void embedAndFillYPlane(VideoSession* s, const ImageBuffer& buffer, AVFrame* encFrame) {
     s->watermarkObj->makeWatermark(buffer, s->watermarkedFrame, WatermarkBase::Layout::RowMajor);
     const auto [height, width] = s->videoDims();
-    // read back straight into the pinned encoder frame
 #if defined(_USE_CUDA_)
-    s->watermarkedFrame.toHostPitched(encFrame->data[0], width, encFrame->linesize[0]);
-#elif defined(_USE_OPENCL_)
-    readPlane(OclQueueManager::getInstance().getQueue(), s->watermarkedFrame.clBuffer(), 0, width, height, encFrame->data[0], encFrame->linesize[0], true);
+    lumaToHost(s, s->watermarkedFrame.data(), width, encFrame);
 #else
     // the row-major Y plane is the transposed array copied with FFmpeg's row pitch
     copyPlane(encFrame->data[0], encFrame->linesize[0], s->watermarkedFrame.getGray().data(), width, width, height);
 #endif
 }
-
-void fillYPlane(const AVFrame* frame, VideoSession* s, AVFrame* encFrame) {
-    loadInputFrame(s, frame->data[0], frame->linesize[0]);
-    embedAndFillYPlane(s, s->inputFrame, encFrame);
-}
+#endif
 
 // writes the held packet to the output container
 void writeHeldPacket(VideoSession* s) {
@@ -1263,6 +1376,10 @@ void encodeWorker(VideoSession* s, EncodeQueue& queue, std::exception_ptr& encEr
         CUDA_CHECK(cudaSetDevice(s->deviceIndex));
 #endif
         while (auto item = queue.pop()) {
+#if defined(_USE_OPENCL_)
+            if (auto* pending = std::get_if<EncodeQueue::PendingFrame>(&*item))
+                *item = finishPendingFrame(s, *pending);
+#endif
             if (std::holds_alternative<AVFramePtr>(*item)) {
                 AVFramePtr frame = std::move(std::get<AVFramePtr>(*item));
 #if defined(_USE_OPENCL_)
@@ -1318,7 +1435,7 @@ void encodeFrameGPU(
                 cudaMemcpy2DAsync(encFrame->data[plane], encFrame->linesize[plane], chroma[plane - 1], chromaPitch[plane - 1], layout.chromaWidth, layout.chromaHeight, cudaMemcpyDefault, stream));
     else
         CUDA_CHECK(cudaMemcpy2DAsync(encFrame->data[1], encFrame->linesize[1], chroma[0], chromaPitch[0], 2 * layout.chromaWidth, layout.chromaHeight, cudaMemcpyDefault, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    waitForGpu(s, stream);
     pushToEncoder(s, queue, std::move(encFrame));
 }
 
@@ -1342,7 +1459,7 @@ void uploadFrameGPU(VideoSession* s, const AVFrame* frame, const bool watermarke
         CUDA_CHECK(cudaMemcpy2DAsync(packed.data() + (plane - 1) * layout.chromaBytes(), layout.chromaWidth, frame->data[plane], frame->linesize[plane], layout.chromaWidth, layout.chromaHeight,
             cudaMemcpyHostToDevice, stream));
     cuda_utils::launchYUV420pToNV12Kernel(packed.data(), encFrame->data[1], encFrame->linesize[1], layout.chromaWidth, layout.chromaHeight, stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    waitForGpu(s, stream);
     pushToEncoder(s, queue, std::move(encFrame));
 }
 #endif
@@ -1389,7 +1506,7 @@ void embedWatermark(VideoSession* s, int& framesCount, const AVFrame* frame, Enc
         if (doEmbed) {
             if (!s->settings.observer)
                 cout << std::format(" [Embedding frame {}]\n", framesCount + 1);
-            loadInputFrame(s, frame->data[0], frame->linesize[0]);
+            loadInputFrame(s, frame);
             s->watermarkObj->makeWatermark(s->inputFrame, s->watermarkedFrame, WatermarkBase::Layout::RowMajor);
         }
 #if defined(_USE_OPENCL_)
@@ -1409,8 +1526,19 @@ void embedWatermark(VideoSession* s, int& framesCount, const AVFrame* frame, Enc
             cout << std::format(" [Embedding frame {}]\n", framesCount + 1);
         // the encoder frame owns the destination while the encode thread processes earlier frames
         auto encFrame = buildEncFrame(s, timing, frame);
-        fillYPlane(frame, s, encFrame.get());
+        loadInputFrame(s, frame);
+#if defined(_USE_OPENCL_)
+        s->watermarkObj->makeWatermark(s->inputFrame, s->watermarkedFrame, WatermarkBase::Layout::RowMajor);
+        const auto [height, width] = s->videoDims();
+        auto& clQueue = OclQueueManager::getInstance().getQueue();
+        EncodeQueue::PendingFrame pending{std::move(encFrame), 1};
+        readPlane(clQueue, s->watermarkedFrame.clBuffer(), 0, width, height, pending.frame->data[0], &pending.filled);
+        clQueue.flush();
+        pushToEncoder(s, queue, std::move(pending));
+#else
+        embedAndFillYPlane(s, s->inputFrame, encFrame.get());
         pushToEncoder(s, queue, std::move(encFrame));
+#endif
     } else {
         // passthrough: take a refcounted reference to the decoded frame (zero data copy)
         AVFramePtr ref(video_utils::checkedAlloc(av_frame_alloc()));
@@ -1426,14 +1554,35 @@ void embedWatermark(VideoSession* s, int& framesCount, const AVFrame* frame, Enc
     framesCount++;
 }
 
+#if defined(_USE_OPENCL_)
+void reportOldestDetection(VideoSession* s) {
+    const auto& oldest = s->pendingDetections.front();
+    cl_utils::waitFor(oldest.ready, "Detect the watermark");
+    reportDetection(s, oldest.pts, oldest.index, std::isfinite(oldest.correlation) ? oldest.correlation : 0.0f);
+    s->pendingDetections.pop_front();
+}
+
+// the GPU gets the next frame before the CPU reads the previous result
+void queueDetection(VideoSession* s, const AVFrame* frame, const int index) {
+    constexpr size_t maxPending = 2;
+    if (s->pendingDetections.size() >= maxPending)
+        reportOldestDetection(s);
+    auto& detection = s->pendingDetections.emplace_back(framePts(frame), index);
+    detection.ready = s->watermarkObj->startDetection(s->inputFrame, detection.correlation);
+}
+#endif
+
 void detectWatermark(VideoSession* s, int& framesCount, const AVFrame* frame) {
     if (framesCount % s->settings.watermarkInterval != 0) {
         framesCount++;
         return;
     }
-    loadInputFrame(s, frame->data[0], frame->linesize[0]);
-    const float correlation = s->watermarkObj->detectWatermark(s->inputFrame);
-    reportDetection(s, frame, framesCount, correlation);
+    loadInputFrame(s, frame);
+#if defined(_USE_OPENCL_)
+    queueDetection(s, frame, framesCount);
+#else
+    reportDetection(s, framePts(frame), framesCount, s->watermarkObj->detectWatermark(s->inputFrame));
+#endif
     framesCount++;
 }
 
@@ -1458,29 +1607,17 @@ void stageOpenCLFrame(VideoSession* s, const AVFrame* frame, const int frameInde
 }
 
 // the packed planar frame, with the watermarked luma when selected, read straight into a pinned encoder frame
-AVFramePtr readBackFrame(VideoSession* s, const FrameTiming& timing, const cl::Buffer& packed, const bool watermarked) {
-    AVFramePtr encFrame = encoderFrame(s, timing);
+EncodeQueue::PendingFrame readBackFrame(VideoSession* s, const FrameTiming& timing, const cl::Buffer& packed, const bool watermarked) {
+    EncodeQueue::PendingFrame pending{encoderFrame(s, timing), 3};
     const PlanarLayout layout = outputLayout(s);
     auto& queue = OclQueueManager::getInstance().getQueue();
-    std::array<int, 3> widths{};
-    std::array<int, 3> heights{};
-    try {
-        for (int plane = 0; plane < 3; ++plane) {
-            const bool fromWatermark = plane == 0 && watermarked;
-            widths[plane] = plane == 0 ? layout.width : layout.chromaWidth;
-            heights[plane] = plane == 0 ? layout.height : layout.chromaHeight;
-            readPlane(queue, fromWatermark ? s->watermarkedFrame.clBuffer() : packed, fromWatermark ? 0 : layout.offset(plane), widths[plane], heights[plane], encFrame->data[plane],
-                encFrame->linesize[plane], false);
-        }
-        queue.finish();
-    } catch (...) {
-        // finish queued DMA into encFrame before unwinding releases it
-        clFinish(queue());
-        throw;
+    for (int plane = 0; plane < 3; ++plane) {
+        const bool fromWatermark = plane == 0 && watermarked;
+        readPlane(queue, fromWatermark ? s->watermarkedFrame.clBuffer() : packed, fromWatermark ? 0 : layout.offset(plane), plane == 0 ? layout.width : layout.chromaWidth,
+            plane == 0 ? layout.height : layout.chromaHeight, pending.frame->data[plane], plane == 2 ? &pending.filled : nullptr);
     }
-    for (int plane = 0; plane < 3; ++plane)
-        unpackPlane(encFrame->data[plane], widths[plane], heights[plane], encFrame->linesize[plane]);
-    return encFrame;
+    queue.flush();
+    return pending;
 }
 
 // a converted 8-bit planar frame to the encoder, the watermarked luma replaces Y on selected frames
@@ -1559,8 +1696,7 @@ void processOpenCLFrame(VideoSession* s, const AVFrame* frame, int& framesCount,
         if (!s->isHdr)
             cl_utils::launchPitchedToFloat(packed, lumaBuffer(s).clBuffer(), width, height, width, manager.getQueue());
         if (mode == VideoMode::DETECT) {
-            const float correlation = s->watermarkObj->detectWatermark(s->inputFrame);
-            reportDetection(s, frame, framesCount, correlation);
+            queueDetection(s, frame, framesCount);
         } else {
             if (!s->settings.observer)
                 cout << std::format(" [Embedding frame {}]\n", framesCount + 1);
@@ -1641,7 +1777,7 @@ void embedHdrFrame(VideoSession* s, int& framesCount, const P010Planes& source, 
         if (doEmbed)
             embedAndFillYPlane(s, s->inputFrame, encFrame.get());
         else
-            s->hdrYScratch.toHostPitched(encFrame->data[0], width, encFrame->linesize[0]);
+            lumaToHost(s, hdrYPtr, width, encFrame.get());
         pushToEncoder(s, queue, std::move(encFrame));
     }
     framesCount++;
@@ -1696,8 +1832,7 @@ void embedWatermarkHWAccel(VideoSession* s, int& framesCount, const AVFrame* fra
             cuda_utils::launchPitchedToFloatKernel(frame->data[0], lumaBuffer(s).data(), width, height, frame->linesize[0], stream);
             embedAndFillYPlane(s, s->inputFrame, encFrame.get());
         } else {
-            CUDA_CHECK(cudaMemcpy2DAsync(encFrame->data[0], encFrame->linesize[0], frame->data[0], frame->linesize[0], width, height, cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
+            lumaToHost(s, frame->data[0], frame->linesize[0], encFrame.get());
         }
         pushToEncoder(s, queue, std::move(encFrame));
     }
@@ -1717,8 +1852,7 @@ void detectWatermarkHWAccel(VideoSession* s, int& framesCount, const AVFrame* fr
     } else {
         cuda_utils::launchPitchedToFloatKernel(frame->data[0], luma.data(), width, height, frame->linesize[0], stream);
     }
-    const float correlation = s->watermarkObj->detectWatermark(luma);
-    reportDetection(s, frame, framesCount, correlation);
+    reportDetection(s, framePts(frame), framesCount, s->watermarkObj->detectWatermark(luma));
     framesCount++;
 }
 #endif
@@ -1907,6 +2041,12 @@ AVCodecContextPtr openDecoder(VideoSession* session) {
     checkCancelled(session);
     if (!decoder)
         decoder = openSoftwareDecoder(session->videoStream->codecpar, session->videoStream->time_base, session->settings.cpuThreads);
+#if defined(_USE_CUDA_)
+    if (decoder && !session->useHwDecoder) {
+        decoder->opaque = session;
+        decoder->get_buffer2 = getPinnedDecoderFrame;
+    }
+#endif
 #if defined(_USE_GPU_)
     // GPU converts HDR for hardware and supported software frames
     if (decoder && !session->useHwDecoder)
@@ -2017,17 +2157,22 @@ bool initFilterGraph(VideoSession* s) { return configureFilterGraph(s, s->inputD
 int videoDispatcher(VideoSession* s, VideoMode op, const bool needsFilter) {
     if (op == VideoMode::DETECT) {
         const int interval = s->settings.watermarkInterval;
-#if defined(_USE_OPENCL_)
-        if (s->useHwDecoder)
-            return processFrames(
-                s, needsFilter, interval, [&](const AVFrame* frame, int& count) { processOpenCLFrame(s, frame, count, op); },
-                [&](const AVFrame* frame, const int index) { stageOpenCLFrame(s, frame, index, op); });
-#endif
 #if defined(_USE_CUDA_)
         if (s->useHwDecoder)
             return processFrames(s, needsFilter, interval, [&](const AVFrame* frame, int& framesCount) { detectWatermarkHWAccel(s, framesCount, frame); });
 #endif
-        return processFrames(s, needsFilter, interval, [&](const AVFrame* frame, int& framesCount) { detectWatermark(s, framesCount, frame); });
+        const auto detectFrame = [&](const AVFrame* frame, int& framesCount) { detectWatermark(s, framesCount, frame); };
+#if defined(_USE_OPENCL_)
+        const int frames = s->useHwDecoder ? processFrames(
+                                                 s, needsFilter, interval, [&](const AVFrame* frame, int& count) { processOpenCLFrame(s, frame, count, op); },
+                                                 [&](const AVFrame* frame, const int index) { stageOpenCLFrame(s, frame, index, op); })
+                                           : processFrames(s, needsFilter, interval, detectFrame);
+        while (!s->pendingDetections.empty())
+            reportOldestDetection(s);
+        return frames;
+#else
+        return processFrames(s, needsFilter, interval, detectFrame);
+#endif
     }
 
     // dedicated encode thread runs concurrently with decode and watermark thread

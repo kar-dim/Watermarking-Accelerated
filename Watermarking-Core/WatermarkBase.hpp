@@ -65,6 +65,11 @@ class WatermarkBase {
 
     virtual float detectWatermark(const ImageBuffer& inputImage) = 0;
 
+#if defined(_USE_OPENCL_)
+    // the GPU writes the correlation until the event completes, it must stay at the same address
+    virtual cl::Event startDetection(const ImageBuffer& inputImage, float& correlation) = 0;
+#endif
+
     virtual EmbedMark embedMark() const = 0;
 
     virtual uint64_t skippedEmbeds() const = 0;

@@ -83,19 +83,21 @@ class WatermarkOCL final : public WatermarkBase {
 
     // compare the prediction errors of the image and the masked watermark
     float detectWatermark(const ImageBuffer& inputImage) override {
-        ensureDetectReady();
-        cl_utils::executeKernel(
-            [&]() {
-                const cl::Buffer input = inputImage.clBuffer();
-                solvePredictionCoefficients(input);
-                // prediction error of the image and of mask * watermark, correlated in one kernel
-                detectKernel.setArg(0, input);
-                enqueue(detectKernel, detectGlobal, cl::NDRange(groupSize));
-                enqueue(corrFinalizeKernel, cl::NDRange(groupSize), cl::NDRange(groupSize));
-            },
-            "detectWatermark");
+        enqueueDetection(inputImage);
         const float result = correlation.scalar();
         return std::isfinite(result) ? result : 0.0f;
+    }
+
+    cl::Event startDetection(const ImageBuffer& inputImage, float& result) override {
+        enqueueDetection(inputImage);
+        return cl_utils::executeKernel(
+            [&]() {
+                cl::Event ready;
+                queue.enqueueReadBuffer(correlation.clBuffer(), CL_FALSE, 0, sizeof(float), &result, nullptr, &ready);
+                queue.flush();
+                return ready;
+            },
+            "startDetection");
     }
 
   private:
@@ -182,6 +184,20 @@ class WatermarkOCL final : public WatermarkBase {
         correlation = std::move(localCorr);
         detectKernel = std::move(detectK);
         corrFinalizeKernel = std::move(finalizeK);
+    }
+
+    void enqueueDetection(const ImageBuffer& inputImage) {
+        ensureDetectReady();
+        cl_utils::executeKernel(
+            [&]() {
+                const cl::Buffer input = inputImage.clBuffer();
+                solvePredictionCoefficients(input);
+                // prediction error of the image and of mask * watermark, correlated in one kernel
+                detectKernel.setArg(0, input);
+                enqueue(detectKernel, detectGlobal, cl::NDRange(groupSize));
+                enqueue(corrFinalizeKernel, cl::NDRange(groupSize), cl::NDRange(groupSize));
+            },
+            "detectWatermark");
     }
 
     // enqueues kernel on in-order queue

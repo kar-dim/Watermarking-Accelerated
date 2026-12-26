@@ -393,6 +393,8 @@ struct OclVideoFrame::Impl {
         cl::Buffer shared;
         UINT64 packed = 0;
         bool acquired = false;
+        // completes after OpenCL reads the buffer, D3D11 writes again only then
+        cl::Event released;
         // decoder surface packed from, frames must be consumed in staging order
         ID3D11Texture2D* source = nullptr;
         UINT sourceSlice = 0;
@@ -430,11 +432,24 @@ struct OclVideoFrame::Impl {
             clFinish(queue());
     }
 
-    // slot neither staged nor current, new one when lookahead holds all
+    // two staged slots, the current one and one that OpenCL still reads
+    static constexpr size_t maxSlots = 4;
+
+    // slot neither staged nor current, waits for OpenCL only when no new slot is allowed
     size_t freeSlot() {
-        for (size_t index = 0; index < slots.size(); ++index)
-            if (index != current && std::ranges::find(staged, index) == staged.end())
+        size_t oldest = slots.size();
+        for (size_t index = 0; index < slots.size(); ++index) {
+            if (index == current || std::ranges::find(staged, index) != staged.end())
+                continue;
+            if (!slots[index].released() || cl_utils::isFinished(slots[index].released, "Read video buffer"))
                 return index;
+            if (oldest == slots.size() || slots[index].packed < slots[oldest].packed)
+                oldest = index;
+        }
+        if (oldest < slots.size() && slots.size() >= maxSlots) {
+            cl_utils::waitFor(slots[oldest].released, "Read video buffer");
+            return oldest;
+        }
         Slot slot;
         D3D11_BUFFER_DESC buffer{};
         buffer.ByteWidth = static_cast<UINT>((bytes + 3) & ~size_t(3));
@@ -451,6 +466,14 @@ struct OclVideoFrame::Impl {
         slot.shared = device->import(slot.buffer.Get(), CL_MEM_READ_ONLY);
         slots.push_back(std::move(slot));
         return slots.size() - 1;
+    }
+
+    void release(Slot& slot) {
+        const cl_mem memory = slot.shared();
+        cl_event released = nullptr;
+        checkCl(device->release(queue(), 1, &memory, 0, nullptr, &released), "Release video buffer");
+        slot.released = cl::Event(released);
+        slot.acquired = false;
     }
 };
 
@@ -564,12 +587,6 @@ void OclVideoFrame::stage(const AVFrame* frame, const bool lumaOnly) {
     std::lock_guard lock(impl->device->mutex);
     const size_t index = impl->freeSlot();
     auto& slot = impl->slots[index];
-    if (slot.acquired) {
-        const cl_mem shared = slot.shared();
-        checkCl(impl->device->release(impl->queue(), 1, &shared, 0, nullptr, nullptr), "Release video buffer");
-        slot.acquired = false;
-        checkCl(clFinish(impl->queue()), "Finish reading video buffer before D3D11 reuse");
-    }
     const auto immediate = impl->device->immediate.Get();
     const D3D11_BOX region{0, 0, 0, static_cast<UINT>(impl->width), static_cast<UINT>(impl->height), 1};
     // decoder reference surface stays read-only, processing uses our texture and buffer
@@ -604,10 +621,12 @@ const cl::Buffer& OclVideoFrame::copyFrom(const AVFrame* frame) {
     auto& slot = impl->slots[impl->staged.front()];
     if (frame->format != AV_PIX_FMT_D3D11 || slot.source != reinterpret_cast<ID3D11Texture2D*>(frame->data[0]) || slot.sourceSlice != reinterpret_cast<uintptr_t>(frame->data[1]))
         throw std::logic_error("D3D11 video frames must be copied in the order they were staged");
-    impl->current = impl->staged.front();
+    const size_t previous = std::exchange(impl->current, impl->staged.front());
     impl->staged.pop_front();
     impl->completion.wait(slot.packed);
     std::lock_guard lock(impl->device->mutex);
+    if (previous < impl->slots.size() && impl->slots[previous].acquired)
+        impl->release(impl->slots[previous]);
     const cl_mem shared = slot.shared();
     checkCl(impl->device->acquire(impl->queue(), 1, &shared, 0, nullptr, nullptr), "Acquire video buffer");
     slot.acquired = true;

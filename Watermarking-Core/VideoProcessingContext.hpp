@@ -11,8 +11,11 @@
 #include "WatermarkBase.hpp"
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 #if defined(_USE_OPENCL_)
@@ -45,6 +48,12 @@ struct VideoSession {
     std::chrono::steady_clock::time_point lastProgress{};
     int64_t progressOrigin = AV_NOPTS_VALUE;
     std::unique_ptr<VideoPreview> preview;
+#if defined(_USE_CUDA_)
+    // page-locked frames of the CPU decoder, declared before it because its threads allocate until it closes
+    std::mutex decoderFramesMutex;
+    video_utils::AVBufferPoolPtr decoderFrames;
+    size_t decoderFrameBytes = 0;
+#endif
     video_utils::AVFormatContextPtr inputFormatCtx;
     video_utils::AVCodecContextPtr inputDecoderCtx;
     const AVStream* videoStream = nullptr;
@@ -86,6 +95,10 @@ struct VideoSession {
     ImageBuffer inputFrame;
     ImageOutputBuffer watermarkedFrame;
 #if defined(_USE_CUDA_)
+    struct EventDeleter {
+        void operator()(const cudaEvent_t event) const { cudaEventDestroy(event); }
+    };
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventDeleter> frameFinished;
     CudaArray<uint8_t> hostYScratch;
     CudaArray<uint8_t> chromaScratch;
     CudaArray<uint8_t> hdrUvScratch;
@@ -94,6 +107,20 @@ struct VideoSession {
 #elif defined(_USE_OPENCL_)
     OclArray<uint8_t> hostYScratch;
     OclArray<uint8_t> progressivePlanes;
+    // CPU-decoded frames that the GPU may still read, oldest first
+    struct UploadedFrame {
+        video_utils::AVFramePtr frame;
+        cl::Event read;
+    };
+    std::deque<UploadedFrame> uploadedFrames;
+    // detections that the GPU may still run, oldest first
+    struct PendingDetection {
+        int64_t pts = AV_NOPTS_VALUE;
+        int index = 0;
+        float correlation = 0.0f;
+        cl::Event ready;
+    };
+    std::deque<PendingDetection> pendingDetections;
 #endif
     // output encoding in embed mode
     OutputFile outputFile; // destroyed after FFmpeg contexts close handles

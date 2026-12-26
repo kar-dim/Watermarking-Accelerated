@@ -5950,6 +5950,75 @@ TEST_F(WatermarkTest, CancelledVideoEmbeddingKeepsTheDestinationAndRemovesTempor
         EXPECT_FALSE(file.path().filename().string().starts_with(".watermark-"));
 }
 
+#if defined(_USE_GPU_)
+// cancelled videos may leave GPU work that still uses its frames
+TEST_F(WatermarkTest, GpuVideosStayTheSameAfterCancellationAndWithPreview) {
+    // progress updates are too rare to stop such a short video, the preview is asked for at every frame
+    struct StoppingObserver : RecordingVideoObserver {
+        mutable int calls = 0;
+        bool wantsPreview() const override {
+            if (cancelProcessing && ++calls == 20)
+                std::stop_source(stop).request_stop();
+            return preview;
+        }
+    };
+    session.reset();
+    const auto input = tempDir / "cancel-gpu.mkv";
+    writeVideoFixture(input, false, AVCOL_TRC_BT709, true, "libx265", AV_PIX_FMT_YUV420P, AVCOL_RANGE_MPEG,
+        {
+            {"preset",      "ultrafast"         },
+            {"x265-params", "lossless=1:pools=2"}
+    },
+        false, {640, 360});
+    const auto devices = getAvailableDevices();
+    for (size_t deviceIndex = 0; deviceIndex < devices.size(); ++deviceIndex) {
+        ASSERT_TRUE(initializeEnvironment(static_cast<int>(deviceIndex)));
+        for (const bool hardware : {false, true}) {
+            SCOPED_TRACE(devices[deviceIndex] + (hardware ? " GPU decode" : " CPU decode"));
+            const auto output = tempDir / std::format("cancel-gpu-{}-{}.mkv", deviceIndex, hardware);
+            const auto run = [&](const bool embed, const bool cancel, const bool preview = false) {
+                StoppingObserver observer;
+                observer.cancelProcessing = cancel;
+                observer.preview = preview;
+                auto settings = makeVideoSettings(input.string());
+                settings.useHwDecoder = hardware;
+                settings.encodeOptions = "-c:v ffv1";
+                settings.observer = &observer;
+                settings.stopToken = observer.stop.get_token();
+                if (embed)
+                    settings.encodeOutputPath = output.string();
+                auto video = initVideo(settings);
+                const auto process = [&] { return embed ? embedVideo(video.get()) : detectVideo(video.get()); };
+                if (cancel)
+                    EXPECT_THROW(process(), VideoCancelled);
+                else
+                    EXPECT_EQ(process(), 100);
+                EXPECT_EQ(observer.previews > 0, preview);
+                return observer.detections;
+            };
+            const auto detections = run(false, false);
+            ASSERT_EQ(detections.size(), 100U);
+            run(true, false);
+            const auto embedded = decodeVideoPlanes(output);
+            for (int repeat = 0; repeat < 3; ++repeat) {
+                EXPECT_EQ(run(false, true).size(), 5U);
+                run(true, true);
+            }
+            const auto repeated = run(false, false);
+            ASSERT_EQ(repeated.size(), detections.size());
+            for (size_t index = 0; index < detections.size(); ++index) {
+                EXPECT_EQ(repeated[index].frame, index + 1);
+                EXPECT_EQ(repeated[index].correlation, detections[index].correlation) << "frame " << index;
+            }
+            for (const bool preview : {false, true}) {
+                run(true, false, preview);
+                EXPECT_EQ(decodeVideoPlanes(output).frames, embedded.frames);
+            }
+        }
+    }
+}
+#endif
+
 TEST_F(WatermarkTest, RejectsAnEncodeOptionsStringWithoutAnEncoder) {
     VideoSettings settings = makeVideoSettings(shortVideoFixture().string());
     settings.encodeOptions = "-preset ultrafast -crf 20";

@@ -50,6 +50,7 @@ void discardOutput(WatermarkCore::VideoSession* s) noexcept;
 void checkCancelled(const WatermarkCore::VideoSession* s);
 int interruptVideo(void* session);
 void reportProgress(WatermarkCore::VideoSession* s, WatermarkCore::VideoState state, bool force = true, const AVFrame* frame = nullptr);
+bool previewDue(const WatermarkCore::VideoSession* s);
 void previewVideoFrame(WatermarkCore::VideoSession* s, const AVFrame* frame, bool encoded);
 void videoLog(const WatermarkCore::VideoSession* s, const std::string& text);
 
